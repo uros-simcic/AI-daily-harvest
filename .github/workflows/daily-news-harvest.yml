@@ -40,7 +40,6 @@ jobs:
           import json
           import os
           from pathlib import Path
-          from unittest.mock import patch
           import fetch_and_summarize as harvest
 
           raw = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"]["cases"]
@@ -48,60 +47,23 @@ jobs:
           articles = json.loads(raw)
           labels = ["Sierra", "Gemini tutorial", "ML testing", "Vanta ad"]
           assert len(articles) == len(labels)
-          by_title = {article["title"]: i for i, article in enumerate(articles)}
-          missing = object()
-          first = [missing] * len(articles)
-          request = harvest.chat_complete
           harvest.RATE_LIMIT_RETRIES = 0
-
-          def observe(client, model, messages):
-              response = request(client, model, messages)
-              inputs = json.loads(messages[1]["content"])
-              reply = harvest.strip_json_fence(response.choices[0].message.content)
-              try:
-                  payload = json.loads(reply)
-              except ValueError:
-                  print("Generation returned invalid JSON")
-                  return response
-              rows = payload.get("items") if isinstance(payload, dict) else None
-              if not isinstance(rows, list) or len(rows) != len(inputs):
-                  print("Generation returned an unaligned batch")
-                  return response
-              for item, row in zip(inputs, rows, strict=True):
-                  i = by_title[item["title"]]
-                  try:
-                      lesson = harvest.parse_summaries(json.dumps({"items": [row]}), 1)[0]
-                      if len(inputs) == len(articles):
-                          first[i] = lesson
-                      decision = lesson if lesson is not None else row["reason"]
-                  except ValueError as error:
-                      draft = row.get("takeaway") if isinstance(row, dict) else None
-                      words = len(harvest.clean_summary(draft).split()) if isinstance(draft, str) else None
-                      decision = f"invalid ({error}, words={words})"
-                  print(f"{'batch' if len(inputs) > 1 else 'retry'} | {labels[i]} | {decision}")
-              return response
-
           client = harvest.build_client()
-          with patch.object(harvest, "chat_complete", side_effect=observe):
-              try:
-                  current = harvest.summarize_all(client, articles)
-              except RuntimeError as error:
-                  if str(error) != "No valid takeaways after fallback; digest was not sent":
-                      raise
-                  current = [None] * len(articles)
-          protected = [old if initial is missing else initial for old, initial in zip(current, first, strict=True)]
-          variants = [("current", current), ("preserve valid rows", protected)]
-          candidates = list(dict.fromkeys((i, text) for _, variant in variants
-                                          for i, text in enumerate(variant) if text is not None))
-          verdicts = harvest.validate_takeaways(client, [articles[i] for i, _ in candidates],
-                                               [text for _, text in candidates])
-          checked = dict(zip(candidates, verdicts, strict=True))
-          for name, variant in variants:
-              results = [checked.get((i, text)) for i, text in enumerate(variant)]
-              for label, lesson in zip(labels, results, strict=True):
-                  print(f"{name} | {label} | {lesson or 'excluded'}")
-              print(f"{name} | three editorial lessons and ad excluded: "
-                    f"{[bool(x) for x in results] == [True, True, True, False]}")
-          if not all(checked.get((i, text)) for i, text in enumerate(protected[:3])) or checked.get((3, protected[3])):
-              raise SystemExit("Fixed-set acceptance criteria not met")
+          drafts = harvest.summarize_all(client, articles)
+          lessons = harvest.validate_takeaways(client, articles, drafts)
+
+          failures = []
+          for i, (label, article, lesson) in enumerate(zip(labels, articles, lessons, strict=True)):
+              words = len(lesson.split()) if lesson else 0
+              print(f"{label} | {words} words | {json.dumps(lesson, ensure_ascii=True)} | {article['url']}")
+              if (i < 3 and not 1 <= words <= 16) or (i == 3 and lesson is not None):
+                  failures.append(label)
+              if not harvest.safe_link(article["url"], harvest.FEEDS[article["source"]]["domains"]):
+                  failures.append(f"{label} source link")
+          if failures:
+              raise SystemExit("Fixed-set failure: " + ", ".join(failures))
+          items = [{**article, "summary": lesson} for article, lesson in zip(articles, lessons, strict=True)
+                   if lesson is not None]
+          print(json.dumps(harvest.build_html(items), ensure_ascii=True))
+          print("Counts and links passed. Compare each printed lesson with its publisher before release.")
           PY
