@@ -168,6 +168,29 @@ class RateLimitTests(unittest.TestCase):
         )
         self.assertTrue(is_rate_limited(err))
 
+    def test_provider_error_logs_only_status_and_numeric_code(self):
+        error = RuntimeError("untrusted response body")
+        error.status_code = 402
+        error.body = '{"code":"2300","message":"private diagnostic"}'
+        client = Mock()
+        client.chat.complete.side_effect = error
+        with patch("time.sleep"), contextlib.redirect_stdout(io.StringIO()) as log:
+            with self.assertRaises(RuntimeError):
+                harvest.chat_complete(client, harvest.MISTRAL_MODEL, [])
+        self.assertIn("HTTP 402, code 2300", log.getvalue())
+        self.assertNotIn("private diagnostic", log.getvalue())
+        self.assertNotIn("untrusted response body", log.getvalue())
+
+    def test_zero_request_allowance_stops_after_one_attempt(self):
+        error = RuntimeError("rate limited")
+        error.status_code = 429
+        error.headers = {"x-ratelimit-limit-req-minute": "0"}
+        client = Mock()
+        client.chat.complete.side_effect = error
+        with patch("time.sleep"), self.assertRaises(RuntimeError):
+            harvest.chat_complete(client, harvest.MISTRAL_MODEL, [])
+        client.chat.complete.assert_called_once()
+
     def test_other_errors_not_rate_limits(self):
         self.assertFalse(is_rate_limited(Exception("timeout connecting to api")))
 
@@ -188,11 +211,16 @@ def completion(text):
     ])
 
 
+def review(evidence, roles=True, strength=True, details=True):
+    return {"evidence": evidence, "roles_match": roles,
+            "strength_matches": strength, "details_supported": details}
+
+
 class GenerationFailureTests(unittest.TestCase):
     def setUp(self):
         self.article = {
-            "title": "Founder Summit tickets",
-            "description": "Register before prices increase at the door.",
+            "title": "Prediction evaluation",
+            "description": "Compare predictions with held-out labels. Keep a separate test set.",
         }
 
     def test_repair_only_unresolved_and_keep_source_alignment(self):
@@ -200,22 +228,22 @@ class GenerationFailureTests(unittest.TestCase):
         first = {"items": [{"status": "skip", "reason": "promotion"},
                            {"status": "keep", "takeaway": "word " * 17},
                            {"status": "keep", "takeaway": "Valid first draft."}]}
-        repaired = {"items": [{"status": "skip", "reason": "promotion"},
-                              {"status": "keep", "takeaway": "Register before prices increase.",
-                               "evidence": self.article["description"]}]}
+        quote = "Compare predictions with held-out labels."
+        choices = {"items": [{"evidence": ""}, {"evidence": quote}]}
+        repaired = {"items": [{"status": "keep", "takeaway": quote}]}
         with patch.object(harvest, "chat_complete", side_effect=[
-            completion(json.dumps(first)), completion(json.dumps(repaired))
+            completion(json.dumps(first)), completion(json.dumps(choices)), completion(json.dumps(repaired))
         ]) as request:
             self.assertEqual(harvest.summarize_all(Mock(), stories),
-                             [None, "Register before prices increase.", "Valid first draft."])
-        inputs = json.loads(request.call_args.args[2][1]["content"])
-        self.assertEqual([x["title"] for x in inputs], ["A", "B"])
-        self.assertEqual(inputs[1]["previous_draft"], "word " * 17)
+                             [None, quote, "Valid first draft."])
+        selection = json.loads(request.call_args_list[1].args[2][1]["content"])
+        self.assertEqual([x["title"] for x in selection], ["A", "B"])
+        self.assertEqual(json.loads(request.call_args.args[2][1]["content"]),
+                         [{"title": "B", "description": quote}])
 
     def test_fabricated_repair_evidence_is_excluded(self):
         first = completion(takeaways("Valid first draft.", "word " * 17))
-        repair = completion(json.dumps({"items": [{"status": "keep", "takeaway": "New.",
-                                                  "evidence": "Invented source."}]}))
+        repair = completion(json.dumps({"items": [{"evidence": "Invented source."}]}))
         with patch.object(harvest, "chat_complete", side_effect=[first, repair]):
             self.assertEqual(harvest.summarize_all(Mock(), [self.article] * 2),
                              ["Valid first draft.", None])
@@ -256,9 +284,10 @@ class HarvestEntryPointTests(unittest.TestCase):
         def respond(*, model, messages, max_tokens):
             self.assertEqual(max_tokens, 2048)
             if messages[0]["content"] == harvest.GROUNDING_INSTRUCTIONS:
-                count = len(json.loads(messages[1]["content"]))
-                return completion(json.dumps({"supported": [True] * count}))
-            if messages[0]["content"] not in (harvest.TAKEAWAY_INSTRUCTIONS, harvest.REPAIR_INSTRUCTIONS):
+                inputs = json.loads(messages[1]["content"])
+                return completion(json.dumps({"items": [review(row["description"]) for row in inputs]}))
+            if messages[0]["content"] not in (harvest.TAKEAWAY_INSTRUCTIONS, harvest.PASSAGE_INSTRUCTIONS,
+                                              harvest.REPAIR_INSTRUCTIONS):
                 return completion('{"groups": []}')
             return generation_replies()
 
@@ -347,7 +376,8 @@ class HarvestEntryPointTests(unittest.TestCase):
             {"status": "skip", "reason": "promotion"},
             {"status": "skip", "reason": "insufficient_source"},
         ]})
-        self.assertEqual(self.run_harvest([completion(reply), completion(reply)], all_skipped=True), 2)
+        choices = json.dumps({"items": [{"evidence": ""}, {"evidence": ""}]})
+        self.assertEqual(self.run_harvest([completion(reply), completion(choices)], all_skipped=True), 2)
 
     def test_partial_batch_reports_partial_and_preserves_existing_history_policy(self):
         self.assertEqual(self.run_harvest([completion(takeaways(
@@ -369,10 +399,26 @@ class GroundingTests(unittest.TestCase):
     def test_rejected_and_skipped_items_keep_alignment(self):
         articles = [{"title": "Test", "description": "Source"}] * 3
         with patch.object(harvest, "chat_complete", return_value=completion(
-                '{"supported": [false, true]}')):
+                json.dumps({"items": [review("Source", details=False), review("Source")]}))):
             self.assertEqual(harvest.validate_takeaways(
                 Mock(), articles, ["Unsupported", None, "Supported"]),
                 [None, None, "Supported"])
+
+    def test_witness_must_match_source_roles_and_strength(self):
+        instruction = "Ask where each problem appears in the files: the PDF page and line, or the bank row."
+        pricing = "Sierra said outcome-based pricing helped double its run-rate revenue to $400 million."
+        rows = [
+            (instruction, "Gemini demands file references.", review(instruction), None),
+            (instruction, "Ask the reader for file references.", review(instruction, roles=False), None),
+            (pricing, "Outcome-based pricing doubled Sierra’s revenue.", review(pricing, strength=False), None),
+            (pricing, "Sierra attributed its growth to advertising.", review("Invented evidence."), None),
+            (instruction, "Ask where each problem appears.", review(instruction), "Ask where each problem appears."),
+        ]
+        for source, lesson, verdict, expected in rows:
+            with self.subTest(lesson=lesson), patch.object(harvest, "chat_complete",
+                    return_value=completion(json.dumps({"items": [verdict]}))):
+                self.assertEqual(harvest.validate_takeaways(Mock(), [{"title": "Report", "description": source}],
+                                                            [lesson]), [expected])
 
     def test_no_candidates_avoids_provider_call(self):
         with patch.object(harvest, "chat_complete") as call:
@@ -381,7 +427,8 @@ class GroundingTests(unittest.TestCase):
             call.assert_not_called()
 
     def test_malformed_verdicts_stop_delivery(self):
-        for reply in ('{}', '{"supported": []}', '{"supported": ["true"]}', 'bad'):
+        for reply in ('{}', '{"items": []}', '{"items": [{}]}', 'bad',
+                      json.dumps({"items": [review("Source", roles="true")]})):
             with self.subTest(reply=reply), patch.object(
                     harvest, "chat_complete", return_value=completion(reply)):
                 with self.assertRaisesRegex(RuntimeError, "digest was not sent"):
@@ -401,6 +448,25 @@ class SourceEvidenceTests(unittest.TestCase):
         self.assertTrue(harvest.has_unsupported_identifiers("It used A100 chips.", article))
         self.assertTrue(harvest.has_unsupported_identifiers("It was 19% faster.", article))
         self.assertFalse(harvest.has_unsupported_identifiers("Blackwell was used.", article))
+
+    def test_currency_and_magnitude_must_match_as_a_unit(self):
+        source = {"title": "Sierra", "description": "Run-rate revenue reached $400 million."}
+        for amount in ("$400M", "$400 billion", "$400", "€400 million"):
+            with self.subTest(amount=amount):
+                self.assertTrue(harvest.has_unsupported_identifiers(amount, source))
+        self.assertFalse(harvest.has_unsupported_identifiers("$400 million", source))
+
+    def test_thin_newsletter_section_keeps_only_its_own_list_items(self):
+        body = ("<h6>AI TRAINING</h6><h4>Audit bills</h4><ol><li>Ask for the row.</li>"
+                "<li>Check the entry.</li></ol><h6>PRESENTED BY VANTA</h6><h4>Assessment</h4>"
+                "<p>Why it matters: Sign up.</p>")
+        stories = harvest.split_issue({"link": "https://therundown.ai/p/bills", "summary": body},
+                                      "The Rundown AI", ["therundown.ai"])
+        with patch.object(harvest.requests, "get") as request:
+            self.assertEqual(harvest.enrich_sources(stories), stories)
+            request.assert_not_called()
+        self.assertEqual([s["description"] for s in stories], ["Ask for the row.\nCheck the entry."])
+        self.assertFalse(harvest.source_quote("the row. Check the entry.", stories[0]["description"]))
 
     def test_preserves_supported_number(self):
         self.assertFalse(harvest.has_unsupported_identifiers("It was 19% faster.",
