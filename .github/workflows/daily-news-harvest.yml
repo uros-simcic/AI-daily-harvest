@@ -47,10 +47,8 @@ jobs:
           articles = json.loads(raw)
           labels = ["Sierra", "Gemini tutorial", "ML testing", "Vanta ad"]
           assert len(articles) == len(labels)
-          harvest.RATE_LIMIT_RETRIES = 0
           client = harvest.build_client()
-          drafts = harvest.summarize_all(client, articles)
-          lessons = harvest.validate_takeaways(client, articles, drafts)
+          lessons = harvest.summarize_all(client, articles)
 
           failures = []
           for i, (label, article, lesson) in enumerate(zip(labels, articles, lessons, strict=True)):
