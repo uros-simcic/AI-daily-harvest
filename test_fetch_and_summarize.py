@@ -162,6 +162,12 @@ class SummaryParseTests(unittest.TestCase):
 
 
 class RateLimitTests(unittest.TestCase):
+    def test_client_uses_groq_endpoint_and_key(self):
+        with patch.dict(os.environ, {"GROQ_API_KEY": "test-only"}, clear=True):
+            with patch.object(harvest, "Mistral") as client:
+                harvest.build_client()
+        client.assert_called_once_with(api_key="test-only", server_url="https://api.groq.com/openai")
+
     def test_mistral_429_body(self):
         err = Exception(
             'API error occurred: Status 429. Body: {"type":"rate_limited","code":"1300"}'
@@ -176,7 +182,7 @@ class RateLimitTests(unittest.TestCase):
         client.chat.complete.side_effect = error
         with patch("time.sleep"), contextlib.redirect_stdout(io.StringIO()) as log:
             with self.assertRaises(RuntimeError):
-                harvest.chat_complete(client, harvest.MISTRAL_MODEL, [])
+                harvest.chat_complete(client, harvest.HARVEST_MODEL, [])
         self.assertIn("HTTP 402, code 2300", log.getvalue())
         self.assertNotIn("private diagnostic", log.getvalue())
         self.assertNotIn("untrusted response body", log.getvalue())
@@ -184,11 +190,11 @@ class RateLimitTests(unittest.TestCase):
     def test_zero_request_allowance_stops_after_one_attempt(self):
         error = RuntimeError("rate limited")
         error.status_code = 429
-        error.headers = {"x-ratelimit-limit-req-minute": "0"}
+        error.headers = {"x-ratelimit-limit-requests": "0"}
         client = Mock()
         client.chat.complete.side_effect = error
         with patch("time.sleep"), self.assertRaises(RuntimeError):
-            harvest.chat_complete(client, harvest.MISTRAL_MODEL, [])
+            harvest.chat_complete(client, harvest.HARVEST_MODEL, [])
         client.chat.complete.assert_called_once()
 
     def test_other_errors_not_rate_limits(self):
@@ -301,7 +307,7 @@ class HarvestEntryPointTests(unittest.TestCase):
                 os.chdir(directory)
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(patch.dict(os.environ, {
-                        "MISTRAL_API_KEY": "test-only",
+                        "GROQ_API_KEY": "test-only",
                         "GMAIL_USER": "sender@example.invalid",
                         "GMAIL_APP_PASSWORD": "test-only",
                         "GMAIL_TO": ("recipient@example.invalid,rejected@example.invalid"

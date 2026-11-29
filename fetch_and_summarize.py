@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch AI news from RSS feeds, summarize with Mistral, email the harvest."""
+"""Fetch AI news from RSS feeds, summarize with Groq, email the harvest."""
 
 import collections
 import html
@@ -49,17 +49,17 @@ FEEDS = {
     },
 }
 
-REQUIRED_ENV = ("MISTRAL_API_KEY", "GMAIL_USER", "GMAIL_APP_PASSWORD", "GMAIL_TO")
+REQUIRED_ENV = ("GROQ_API_KEY", "GMAIL_USER", "GMAIL_APP_PASSWORD", "GMAIL_TO")
 
 ARTICLES_PER_FEED = 4
 MAX_ENTRY_AGE_DAYS = 3  # ignore entries older than this, see entry_is_fresh
 MAX_TAKEAWAY_WORDS = 16
 MAX_STORY_CHARS = 4000  # cap per-story text sent to the model
-# This versioned model accepted a live request with the free account.
-MISTRAL_MODEL = "ministral-14b-2512"
+# This model passed the four-story comparison on Groq Free.
+HARVEST_MODEL = "openai/gpt-oss-120b"
 # Use the same accessible model for duplicate detection.
-DUP_MODEL = "ministral-14b-2512"
-# The console lists 0.03 requests/second; leave at least 35 seconds.
+DUP_MODEL = HARVEST_MODEL
+# Space requests to ease bursts against the free token allowance.
 MIN_REQUEST_GAP = 35.0
 RATE_LIMIT_RETRIES = 4
 HTTP_TIMEOUT = 15
@@ -246,10 +246,10 @@ def fetch_articles():
 
 
 def build_client():
-    api_key = os.environ.get("MISTRAL_API_KEY")
+    api_key = os.environ.get("GROQ_API_KEY")
     if not api_key:
-        sys.exit("MISTRAL_API_KEY is not set")
-    return Mistral(api_key=api_key)
+        sys.exit("GROQ_API_KEY is not set")
+    return Mistral(api_key=api_key, server_url="https://api.groq.com/openai")
 
 
 _last_request_at = 0.0
@@ -292,9 +292,9 @@ def chat_complete(client, model, messages):
                     body = {}
                 code = str(body.get("code", "")) if isinstance(body, dict) else ""
                 code = code if re.fullmatch(r"[0-9]{4}", code) else "unknown"
-                print(f"[warn] Mistral {model} HTTP {status}, code {code}")
-                if status == 429 and getattr(e, "headers", {}).get("x-ratelimit-limit-req-minute") == "0":
-                    print("[warn] Mistral reports zero requests per minute for this model")
+                print(f"[warn] Groq {model} HTTP {status}, code {code}")
+                if status == 429 and getattr(e, "headers", {}).get("x-ratelimit-limit-requests") == "0":
+                    print("[warn] Groq reports a daily request limit of zero for this model")
                     raise
             if not is_rate_limited(e) or attempt == RATE_LIMIT_RETRIES:
                 raise
@@ -517,7 +517,7 @@ def validate_takeaways(client, articles, summaries):
     if not candidates:
         return summaries
     try:
-        response = chat_complete(client, MISTRAL_MODEL, [
+        response = chat_complete(client, HARVEST_MODEL, [
             {"role": "system", "content": GROUNDING_INSTRUCTIONS},
             {"role": "user", "content": json.dumps(candidates)},
         ])
@@ -567,7 +567,7 @@ REPAIR_INSTRUCTIONS = (
 
 
 def request_rows(client, source, instructions):
-    response = chat_complete(client, MISTRAL_MODEL, [
+    response = chat_complete(client, HARVEST_MODEL, [
         {"role": "system", "content": instructions},
         {"role": "user", "content": json.dumps(source)},
     ])
@@ -957,7 +957,7 @@ def send_email(html_body):
 if __name__ == "__main__":
     load_dotenv()
     preview = os.environ.get("HARVEST_PREVIEW") == "1"
-    required = ("MISTRAL_API_KEY",) if preview else REQUIRED_ENV
+    required = ("GROQ_API_KEY",) if preview else REQUIRED_ENV
     missing = [v for v in required if not os.environ.get(v)]
     if missing:
         sys.exit(f"missing env vars: {', '.join(missing)}")
