@@ -6,9 +6,9 @@ AI news from TechCrunch, VentureBeat and The Rundown, delivered as short,
 practical lessons in one daily email.
 
 The app fetches recent articles, prepares the source text, generates teaching
-takeaways with Groq, checks factual support and removes duplicate stories.
-Each takeaway is limited to 16 words. Duplicate checks use word overlap and
-the same Groq-hosted model.
+takeaways with Groq, checks that the quoted evidence occurs in the story,
+and removes duplicates using word overlap. Each daily digest makes up to six
+single-story requests, rotating through publishers. Lessons are limited to 16 words.
 
 Runs for free on GitHub Actions.
 
