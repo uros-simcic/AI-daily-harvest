@@ -46,7 +46,7 @@ jobs:
       - name: fetch, summarize and send
         env:
           HARVEST_PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && '1' || '0' }}
-          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           GMAIL_TO: ${{ secrets.GMAIL_TO }}
