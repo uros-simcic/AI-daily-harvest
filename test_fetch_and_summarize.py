@@ -70,6 +70,7 @@ class RundownSectionTests(unittest.TestCase):
                                      "<p>Compare the formula with a known result.</p>")
                 self.assertEqual(len(stories), 1)
                 self.assertIn("known result", stories[0]["description"])
+                self.assertEqual(stories[0]["section_heading"], category.replace("\u2019", "'"))
 
     def test_sponsors_are_excluded_even_with_why_it_matters(self):
         for category in ["TOGETHER WITH ACME", "PRESENTED BY ACME", "SPONSORED BY ACME"]:
@@ -185,6 +186,22 @@ class LessonTests(unittest.TestCase):
                     keep("Draft."), completion(bad_review)]):
                 self.assertEqual(harvest.summarize_all(None, articles, headline_fallback=True),
                                  ["Headline: Editorial"])
+
+    def test_publisher_sponsor_label_skips_generation_review_and_fallback(self):
+        ad = {"source": "The Rundown AI", "title": "Spot your AI governance gaps",
+              "description": "Take the assessment.", "editorial": True,
+              "section_heading": "Presented   by Vanta"}
+        story = {"source": "The Rundown AI", "title": "Gemini billing tutorial",
+                 "description": "Ask for the bank row.", "section_heading": "AI TRAINING"}
+        with patch.object(harvest, "MAX_REQUESTS_PER_DIGEST", 2), patch.object(
+                harvest, "chat_complete", side_effect=[
+                    keep("Ask for the bank row."), completion('{"2":1}'),
+                ]) as request:
+            self.assertEqual(harvest.summarize_all(None, [ad, story], headline_fallback=True),
+                             [None, "Ask for the bank row."])
+        self.assertEqual(request.call_count, 2)
+        for call in request.call_args_list:
+            self.assertNotIn(ad["title"], call.args[2][1]["content"])
 
     def test_review_promotion_clears_headline_fallback(self):
         ad = {"source": "Example", "title": "Sponsored demo", "editorial": True,

@@ -160,6 +160,12 @@ def entry_is_fresh(entry):
     return time.mktime(published) >= time.time() - MAX_ENTRY_AGE_DAYS * 86400
 
 
+def is_sponsored_section(heading):
+    """Recognize sponsorship labels supplied by the publisher."""
+    normalized = " ".join(heading.split()).upper()
+    return normalized.startswith(("TOGETHER WITH", "PRESENTED BY", "SPONSORED BY"))
+
+
 def split_issue(entry, source, domain):
     """Keep news and editorial teaching sections; exclude sponsor blocks."""
     link = unwrap_article_url(entry.get("link", ""))
@@ -169,7 +175,6 @@ def split_issue(entry, source, domain):
     body = entry.get("content", [{}])[0].get("value", "") or entry.get("summary", "")
     stories = []
     teaching_sections = {"AI TRAINING", "ROWAN'S CORNER", "NATE'S NOTEBOOK"}
-    sponsor_prefixes = ("TOGETHER WITH", "PRESENTED BY", "SPONSORED BY")
     category = ""
     # Category headings also delimit stories, keeping later sections separate.
     parts = re.split(r"<h([346])\b[^>]*>(.*?)</h\1>", body, flags=re.S | re.I)
@@ -182,7 +187,7 @@ def split_issue(entry, source, domain):
         if level == "3":
             category = ""
             continue
-        if category.startswith(sponsor_prefixes):
+        if is_sponsored_section(category):
             continue
         blocks = re.split(r"</(?:li|p)\s*>|<br\s*/?>", block, flags=re.I)
         lines = [" ".join(html.unescape(TAG_RE.sub(" ", part)).split()) for part in blocks]
@@ -193,6 +198,7 @@ def split_issue(entry, source, domain):
             text = text[text.index("The Rundown:"):]
         stories.append({
             "source": source,
+            "section_heading": category,
             "editorial": bool(category and (category in teaching_sections or "Why it matters" in text)),
             "title": TAG_RE.sub("", heading).strip(),
             "url": link,
@@ -506,6 +512,9 @@ def summarize_all(client, articles, *, headline_fallback=False):
     """Give each publisher a turn and return lessons in original input order."""
     groups = collections.defaultdict(list)
     for index, article in enumerate(articles):
+        if is_sponsored_section(article.get("section_heading", "")):
+            print(f"[info] story {index + 1}: excluded by publisher sponsorship label")
+            continue
         groups[article["source"]].append(index)
     order = (index for group in itertools.zip_longest(*groups.values())
              for index in group if index is not None)
