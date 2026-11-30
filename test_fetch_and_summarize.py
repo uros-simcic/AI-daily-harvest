@@ -126,7 +126,7 @@ class LessonTests(unittest.TestCase):
     def test_word_limit_and_invalid_status(self):
         for n in (1, 16):
             text = " ".join(["word"] * n)
-            self.assertEqual(harvest.validate_lesson({"passage": 1, "takeaway": text}, ["Source."]), text)
+            self.assertEqual(harvest.validate_lesson({"passage": 1, "takeaway": text}, ["Source."]), (text, 1))
         with self.assertRaises(ValueError):
             harvest.validate_lesson({"passage": 1, "takeaway": "word " * 17}, ["Source."])
         for row in (None, {}, {"status": "skip", "reason": "unknown"},
@@ -150,9 +150,56 @@ class LessonTests(unittest.TestCase):
         replies = [completion(json.dumps({"status": "keep", "candidates": [
             {"passage": 1, "takeaway": draft}, {"passage": "2", "takeaway": good},
         ]})) for draft, good in zip(drafts, expected, strict=True)]
+        replies.append(completion('{"1":1,"2":1}'))
         with patch.object(harvest, "chat_complete", side_effect=replies) as request:
             self.assertEqual(harvest.summarize_all(None, articles), expected)
-            self.assertEqual(request.call_count, len(articles))
+            self.assertEqual(request.call_count, len(articles) + 1)
+
+    def test_batch_review_can_reject_changed_actors_and_select_an_alternative(self):
+        sierra = "Sierra is developing agent protocols with Meta, Stripe, and Walmart."
+        gemini = "Ask Gemini for the PDF page and line or bank row behind each finding."
+        articles = [
+            {"source": "TechCrunch AI", "title": "Sierra", "description": sierra},
+            {"source": "The Rundown AI", "title": "Gemini billing tutorial", "description": gemini},
+        ]
+        wrong = ["Stripe and Walmart are developing agent protocols without Sierra.",
+                 "Gemini asks users to cite PDF pages and bank rows before using billing results."]
+        replies = [completion(json.dumps({"status": "keep", "candidates": [
+            {"passage": 1, "takeaway": bad}, {"passage": 1, "takeaway": good},
+        ]})) for bad, good in zip(wrong, (sierra, gemini), strict=True)]
+        replies.append(completion('{"1":2,"2":2}'))
+        with patch.object(harvest, "chat_complete", side_effect=replies) as request:
+            self.assertEqual(harvest.summarize_all(None, articles), [sierra, gemini])
+        payload = json.loads(request.call_args.args[2][1]["content"])
+        for index, evidence in enumerate((sierra, gemini), 1):
+            self.assertEqual(payload[str(index)]["candidates"][0],
+                             {"takeaway": wrong[index - 1], "passage": 1})
+            self.assertEqual(payload[str(index)]["passages"], {"1": evidence})
+        self.assertEqual(request.call_count, 3)
+
+    def test_invalid_review_cannot_publish_unverified_drafts(self):
+        articles = [{"source": "Example", "title": "Editorial", "editorial": True,
+                     "description": "Evidence."}]
+        for bad_review in ("invalid JSON", '{"1":true}', '{"1":2}', '{}', '{"2":1}'):
+            with self.subTest(review=bad_review), patch.object(harvest, "chat_complete", side_effect=[
+                    keep("Draft."), completion(bad_review)]):
+                self.assertEqual(harvest.summarize_all(None, articles, headline_fallback=True),
+                                 ["Headline: Editorial"])
+
+    def test_review_promotion_clears_headline_fallback(self):
+        ad = {"source": "Example", "title": "Sponsored demo", "editorial": True,
+              "description": "Buy a subscription."}
+        with patch.object(harvest, "chat_complete", side_effect=[
+                keep("Buy a subscription."), completion('{"1":-1}')]):
+            self.assertEqual(harvest.summarize_all(None, [ad], headline_fallback=True), [None])
+
+    def test_review_budget_skips_long_evidence_without_truncating_it(self):
+        article = {"source": "Example", "title": "Editorial", "editorial": True,
+                   "description": "Detail " * harvest.MAX_REVIEW_STORY_BYTES}
+        with patch.object(harvest, "chat_complete", return_value=keep("Draft.")) as request:
+            self.assertEqual(harvest.summarize_all(None, [article], headline_fallback=True),
+                             ["Headline: Editorial"])
+        request.assert_called_once()
 
     def test_causal_wording_and_fallback_are_separate(self):
         source = "Sierra says outcome-based pricing helped double its run-rate revenue."
@@ -162,11 +209,15 @@ class LessonTests(unittest.TestCase):
                                 (source.replace("helped double", "prevented growth in"), False)):
             for number in (1, "1"):
                 row = {"status": "keep", "passage": number, "takeaway": draft}
-                with self.subTest(draft=draft, number=number), patch.object(
-                        harvest, "chat_complete", return_value=completion(json.dumps(row))):
-                    self.assertEqual(harvest.summarize_all(None, [article]), [source if accepted else None])
-                    expected = source if accepted else "Headline: " + " ".join(map(str, range(16)))
-                    self.assertEqual(harvest.summarize_all(None, [article], headline_fallback=True), [expected])
+                for fallback in (False, True):
+                    with self.subTest(draft=draft, number=number, fallback=fallback), patch.object(
+                            harvest, "chat_complete", side_effect=[
+                                completion(json.dumps(row)), completion('{"1":1}'),
+                            ]) as request:
+                        expected = source if accepted else harvest.headline(article) if fallback else None
+                        self.assertEqual(harvest.summarize_all(
+                            None, [article], headline_fallback=fallback), [expected])
+                        self.assertEqual(request.call_count, 2 if accepted else 1)
 
     def test_unclassified_ad_with_rejected_keep_reply_has_no_headline(self):
         article = {"source": "The Rundown AI", "title": "Spot your AI governance gaps",
@@ -190,14 +241,17 @@ class LessonTests(unittest.TestCase):
                     for i, source in enumerate(["A", "A", "B", "C", "A"])]
         def respond(client, model, messages):
             story = json.loads(messages[1]["content"])
+            if messages[0]["content"] == harvest.REVIEW_INSTRUCTIONS:
+                return completion(json.dumps({story_id: 1 for story_id in story}))
             quote = story["passages"]["1"] if story["title"] != "2" else "Source sentence 0."
             return completion(json.dumps({"status": "keep", "takeaway": quote, "passage": 1}))
-        with patch.object(harvest, "MAX_REQUESTS_PER_DIGEST", 3), patch.object(
+        with patch.object(harvest, "MAX_REQUESTS_PER_DIGEST", 4), patch.object(
                 harvest, "chat_complete", side_effect=respond) as request:
             self.assertEqual(harvest.summarize_all(Mock(), articles),
                              ["Source sentence 0.", None, None, "Source sentence 3.", None])
         self.assertEqual([json.loads(call.args[2][1]["content"])["title"]
-                          for call in request.call_args_list], ["0", "2", "3"])
+                          for call in request.call_args_list[:-1]], ["0", "2", "3"])
+        self.assertEqual(request.call_count, 4)
 
 
 class RateLimitTests(unittest.TestCase):
@@ -280,7 +334,8 @@ class HarvestEntryPointTests(unittest.TestCase):
 
         def respond(*, model, messages, max_tokens):
             self.assertEqual(max_tokens, 2048)
-            self.assertEqual(messages[0]["content"], harvest.TAKEAWAY_INSTRUCTIONS)
+            self.assertIn(messages[0]["content"],
+                          (harvest.TAKEAWAY_INSTRUCTIONS, harvest.REVIEW_INSTRUCTIONS))
             return generation_replies()
 
         provider.chat.complete.side_effect = respond
@@ -326,9 +381,11 @@ class HarvestEntryPointTests(unittest.TestCase):
                         mail = smtp.return_value.__enter__.return_value
                         mail.sendmail.assert_called_once()
                         if any(isinstance(reply, RuntimeError) for reply in replies):
-                            self.assertIn("Headline: Beta robot actuator release", mail.sendmail.call_args.args[2]
-                                          if isinstance(mail.sendmail.call_args.args[2], str) else
-                                          mail.sendmail.call_args.args[2].decode())
+                            message = mail.sendmail.call_args.args[2]
+                            if isinstance(message, bytes):
+                                message = message.decode()
+                            self.assertIn("Headline: Alpha inference memory research", message)
+                            self.assertIn("Headline: Beta robot actuator release", message)
                         if partial:
                             self.assertIn("partial_delivery", printed.getvalue())
                             self.assertNotIn("sent 2 articles", printed.getvalue())
@@ -343,9 +400,14 @@ class HarvestEntryPointTests(unittest.TestCase):
     def test_429_stops_after_one_call(self):
         self.assertEqual(self.run_harvest([RuntimeError("429")]), 1)
 
-    def test_outage_keeps_the_lesson_and_sends_the_next_headline(self):
+    def test_generation_outage_uses_headlines_for_unreviewed_drafts(self):
         replies = [keep("A supported source about inference memory."), RuntimeError("unavailable")]
         self.assertEqual(self.run_harvest(replies), 2)
+
+    def test_review_outage_uses_headlines(self):
+        replies = [keep("A supported source about inference memory."),
+                   keep("A different source about robot actuators."), RuntimeError("unavailable")]
+        self.assertEqual(self.run_harvest(replies), 3)
 
     def test_promotions_and_unclassified_malformed_rows_send_nothing(self):
         replies = [completion('{"status":"skip","reason":"promotion"}'), completion("not JSON")]
@@ -355,8 +417,8 @@ class HarvestEntryPointTests(unittest.TestCase):
         for options in ({}, {"partial": True}, {"preview": True}):
             with self.subTest(options=options):
                 replies = [keep("A supported source about inference memory."),
-                           keep("A different source about robot actuators.")]
-                self.assertEqual(self.run_harvest(replies, **options), 2)
+                           keep("A different source about robot actuators."), completion('{"1":1,"2":1}')]
+                self.assertEqual(self.run_harvest(replies, **options), 3)
 
 
 class SourceEvidenceTests(unittest.TestCase):
