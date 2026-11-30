@@ -132,6 +132,30 @@ class LessonTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 harvest.parse_item(row, 1)
 
+    def test_causal_wording_and_fallback_are_separate(self):
+        source = "Sierra says outcome-based pricing helped double its run-rate revenue."
+        article = {"source": "TechCrunch AI", "description": source,
+                   "title": " ".join(str(i) for i in range(20))}
+        for draft, accepted in ((source, True), (source.replace("helped double", "alone doubled"), False),
+                                (source.replace("helped double", "prevented growth in"), False)):
+            for number in (1, "1"):
+                row = {"status": "keep", "passage": number, "takeaway": draft}
+                with self.subTest(draft=draft, number=number), patch.object(
+                        harvest, "chat_complete", return_value=completion(json.dumps(row))):
+                    self.assertEqual(harvest.summarize_all(None, [article]), [source if accepted else None])
+                    expected = source if accepted else "Headline: " + " ".join(map(str, range(16)))
+                    self.assertEqual(harvest.summarize_all(None, [article], headline_fallback=True), [expected])
+
+    def test_explicit_ad_never_falls_back_and_unknown_outage_item_is_skipped(self):
+        articles = [{"source": "Example", "title": title, "description": "Example article.",
+                     "editorial": editorial} for title, editorial in
+                    [("Ad", True), ("Editorial", True), ("Unknown", False)]]
+        replies = [completion('{"status":"skip","reason":"promotion"}'), RuntimeError("outage")]
+        with patch.object(harvest, "chat_complete", side_effect=replies) as request:
+            self.assertEqual(harvest.summarize_all(None, articles, headline_fallback=True),
+                             [None, "Headline: Editorial", None])
+            self.assertEqual(request.call_count, 2)
+
     def test_publisher_order_cap_and_evidence_alignment(self):
         articles = [{"source": source, "title": str(i), "description": f"Source sentence {i}."}
                     for i, source in enumerate(["A", "A", "B", "C", "A"])]
@@ -207,8 +231,9 @@ class HarvestEntryPointTests(unittest.TestCase):
             ("Alpha inference memory research", "A supported source about inference memory. " * 20),
             ("Beta robot actuator release", "A different source about robot actuators. " * 20),
         ]
+        category = "" if all_skipped else "<category>News</category>"
         rss = ("<rss version='2.0'><channel>" + "".join(
-            f"<item><title>{title}</title>"
+            f"<item>{category}<title>{title}</title>"
             f"<link>https://techcrunch.com/example-{i}/</link>"
             f"<description>{description}</description></item>"
             for i, (title, description) in enumerate(articles)
@@ -271,6 +296,10 @@ class HarvestEntryPointTests(unittest.TestCase):
                         runpy.run_path(str(script), run_name="__main__")
                         mail = smtp.return_value.__enter__.return_value
                         mail.sendmail.assert_called_once()
+                        if any(isinstance(reply, RuntimeError) for reply in replies):
+                            self.assertIn("Headline: Beta robot actuator release", mail.sendmail.call_args.args[2]
+                                          if isinstance(mail.sendmail.call_args.args[2], str) else
+                                          mail.sendmail.call_args.args[2].decode())
                         if partial:
                             self.assertIn("partial_delivery", printed.getvalue())
                             self.assertNotIn("sent 2 articles", printed.getvalue())
@@ -283,13 +312,13 @@ class HarvestEntryPointTests(unittest.TestCase):
         return generation_replies.call_count
 
     def test_429_stops_after_one_call(self):
-        self.assertEqual(self.run_harvest([RuntimeError("429")], error="rate-limited"), 1)
+        self.assertEqual(self.run_harvest([RuntimeError("429")]), 1)
 
-    def test_provider_outage_preserves_history(self):
+    def test_outage_keeps_the_lesson_and_sends_the_next_headline(self):
         replies = [keep("A supported source about inference memory."), RuntimeError("unavailable")]
-        self.assertEqual(self.run_harvest(replies, error="digest was not sent"), 2)
+        self.assertEqual(self.run_harvest(replies), 2)
 
-    def test_skipped_or_malformed_rows_send_nothing(self):
+    def test_promotions_and_unclassified_malformed_rows_send_nothing(self):
         replies = [completion('{"status":"skip","reason":"promotion"}'), completion("not JSON")]
         self.assertEqual(self.run_harvest(replies, all_skipped=True), 2)
 

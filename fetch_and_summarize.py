@@ -191,6 +191,7 @@ def split_issue(entry, source, domain):
             text = text[text.index("The Rundown:"):]
         stories.append({
             "source": source,
+            "editorial": bool(category and (category in teaching_sections or "Why it matters" in text)),
             "title": TAG_RE.sub("", heading).strip(),
             "url": link,
             "description": text[:MAX_STORY_CHARS],
@@ -227,9 +228,14 @@ def fetch_articles():
             if not safe_link(link, cfg["domains"]):
                 print(f"[warn] {source}: skipping entry with suspect url: {link}")
                 continue
+            tags = {tag.get("term", "").strip().casefold() for tag in entry.get("tags", [])}
+            if any(re.search(r"\b(sponsored|advertorial|partner content|press release)\b", tag)
+                   for tag in tags):
+                continue
             articles.append({
                 "source": source,
                 "title": entry.get("title", "").strip(),
+                "editorial": bool(tags & {"news", "analysis", "editorial", "reporting"}),
                 "url": link,
                 # descriptions often contain embedded HTML, strip to plain
                 # text. Feeds double-encode their entities, so unescape
@@ -275,8 +281,8 @@ def chat_complete(client, model, messages):
         if isinstance(status, int):
             print(f"[warn] Groq {model} HTTP {status}")
         if is_rate_limited(exc):
-            raise RuntimeError("Provider rate-limited; digest was not sent") from None
-        raise RuntimeError("Provider unavailable; digest was not sent") from None
+            raise RuntimeError("Provider rate-limited") from None
+        raise RuntimeError("Provider unavailable") from None
 
 
 def strip_json_fence(text):
@@ -362,7 +368,7 @@ def enrich_sources(articles):
                                 description = fuller
             except (requests.RequestException, UnicodeError, LookupError):
                 pass  # The original feed text can still support a takeaway.
-        if description.strip():
+        if description.strip() or article.get("editorial"):
             enriched.append({**article, "description": description})
         else:
             print(f"[info] source {index}: excluded empty_source")
@@ -385,6 +391,8 @@ TAKEAWAY_INSTRUCTIONS = (
     "Preserve the actor, attribution, uncertainty, numbers, units and model names. "
     "For tutorials address the reader. Do not infer causes or changes over time. "
     "Select one numbered passage first. Write a lesson supported by that passage alone. "
+    "For a causal claim, copy a complete standalone source sentence of at most 16 words. "
+    "If it is longer, select a different supported point. "
     "Copy any amount or model name exactly. Keep who said, asked or did what. "
     'Return JSON {"status":"keep","passage":1,"takeaway":"..."} using its actual passage number. '
     "For an ad or an unsupported story "
@@ -414,7 +422,19 @@ def source_passages(description):
             for part in re.split(r"(?<=[.!?])\s+(?=[A-Z])", line) if part.strip()]
 
 
-def summarize_all(client, articles):
+CAUSAL_LANGUAGE = re.compile(
+    r"\b(?:help(?:s|ed|ing)?|caus(?:e[ds]?|ing)|because|due to|led to|leads? to|"
+    r"result(?:s|ed)? (?:from|in)|enabl(?:e[ds]?|ing)|prevent(?:s|ed|ing)?|"
+    r"driv(?:e[sn]?|ing)|drove|thanks to|single.hand(?:ed)?ly|responsible for)\b", re.I
+)
+
+
+def headline(article):
+    words = article["title"].split()[:MAX_TAKEAWAY_WORDS]
+    return "Headline: " + " ".join(words) if words else None
+
+
+def summarize_all(client, articles, *, headline_fallback=False):
     """Give each publisher a turn and return lessons in original input order."""
     groups = collections.defaultdict(list)
     for index, article in enumerate(articles):
@@ -422,14 +442,25 @@ def summarize_all(client, articles):
     order = (index for group in itertools.zip_longest(*groups.values())
              for index in group if index is not None)
     results = [None] * len(articles)
+    provider_error = None
     for index in itertools.islice(order, MAX_REQUESTS_PER_DIGEST):
         article = articles[index]
+        if headline_fallback and article.get("editorial"):
+            results[index] = headline(article)
+        if provider_error or not article["description"].strip():
+            continue
         passages = source_passages(article["description"][:MAX_STORY_CHARS])
         story = {"title": article["title"], "passages": dict(enumerate(passages, 1))}
-        response = chat_complete(client, HARVEST_MODEL, [
-            {"role": "system", "content": TAKEAWAY_INSTRUCTIONS},
-            {"role": "user", "content": json.dumps(story)},
-        ])
+        try:
+            response = chat_complete(client, HARVEST_MODEL, [
+                {"role": "system", "content": TAKEAWAY_INSTRUCTIONS},
+                {"role": "user", "content": json.dumps(story)},
+            ])
+        except RuntimeError as exc:
+            if not headline_fallback:
+                raise
+            provider_error = exc
+            continue
         content = response.choices[0].message.content if response.choices else None
         try:
             row = json.loads(strip_json_fence(content if isinstance(content, str) else ""))
@@ -438,13 +469,29 @@ def summarize_all(client, articles):
             print(f"[info] story {index + 1}: invalid response or word count")
             continue
         if lesson is None:
+            if row["reason"] == "promotion":
+                results[index] = None
             continue
+        if headline_fallback:
+            # A valid keep response classifies this story as editorial.
+            results[index] = headline(article)
         number = row.get("passage")
+        if isinstance(number, str) and re.fullmatch(r"[1-9][0-9]{0,3}", number):
+            number = int(number)
         if type(number) is not int or not 1 <= number <= len(passages):
+            print(f"[info] story {index + 1}: invalid passage ID")
             continue
-        if has_unsupported_identifiers(lesson, {"title": "", "description": passages[number - 1]}):
+        passage = passages[number - 1]
+        if has_unsupported_identifiers(lesson, {"title": "", "description": passage}):
+            print(f"[info] story {index + 1}: unsupported identifier")
             continue
+        if CAUSAL_LANGUAGE.search(passage) or CAUSAL_LANGUAGE.search(lesson):
+            if lesson != passage or not re.fullmatch(r".+[.!?]", passage):
+                print(f"[info] story {index + 1}: causal wording differs or sentence incomplete")
+                continue
         results[index] = lesson
+    if provider_error and not any(results):
+        raise provider_error
     return results
 
 
@@ -631,7 +678,7 @@ if __name__ == "__main__":
     for index, article in enumerate(fresh, 1):
         print(f"[info] validation item {index}: {json.dumps(article['title'], ensure_ascii=True)}")
     client = build_client()
-    summaries = summarize_all(client, fresh)
+    summaries = summarize_all(client, fresh, headline_fallback=True)
     eligible = []
     for article, summary in zip(fresh, summaries):
         if summary is not None:
