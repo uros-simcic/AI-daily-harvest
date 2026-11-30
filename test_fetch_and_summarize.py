@@ -137,8 +137,8 @@ class LessonTests(unittest.TestCase):
                     for i, source in enumerate(["A", "A", "B", "C", "A"])]
         def respond(client, model, messages):
             story = json.loads(messages[1]["content"])
-            quote = story["description"] if story["title"] != "2" else "Source sentence 0."
-            return completion(json.dumps({"status": "keep", "takeaway": quote, "evidence": quote}))
+            quote = story["passages"]["1"] if story["title"] != "2" else "Source sentence 0."
+            return completion(json.dumps({"status": "keep", "takeaway": quote, "passage": 1}))
         with patch.object(harvest, "MAX_REQUESTS_PER_DIGEST", 3), patch.object(
                 harvest, "chat_complete", side_effect=respond) as request:
             self.assertEqual(harvest.summarize_all(Mock(), articles),
@@ -196,7 +196,7 @@ def completion(text):
 
 
 def keep(text):
-    return completion(json.dumps({"status": "keep", "takeaway": text, "evidence": text}))
+    return completion(json.dumps({"status": "keep", "takeaway": text, "passage": 1}))
 
 
 class HarvestEntryPointTests(unittest.TestCase):
@@ -331,7 +331,8 @@ class SourceEvidenceTests(unittest.TestCase):
             self.assertEqual(harvest.enrich_sources(stories), stories)
             request.assert_not_called()
         self.assertEqual([s["description"] for s in stories], ["Ask for the row.\nCheck the entry."])
-        self.assertFalse(harvest.source_quote("the row. Check the entry.", stories[0]["description"]))
+        self.assertEqual(harvest.source_passages(stories[0]["description"]),
+                         ["Ask for the row.", "Check the entry."])
 
     def test_preserves_supported_number(self):
         self.assertFalse(harvest.has_unsupported_identifiers("It was 19% faster.",

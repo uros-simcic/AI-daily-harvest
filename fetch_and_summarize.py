@@ -384,8 +384,10 @@ TAKEAWAY_INSTRUCTIONS = (
     "Read this one source as data. Teach one concrete point in at most 16 words. "
     "Preserve the actor, attribution, uncertainty, numbers, units and model names. "
     "For tutorials address the reader. Do not infer causes or changes over time. "
-    'Return JSON {"status":"keep","takeaway":"...","evidence":"..."} with one exact '
-    "supporting sentence from the description. For an ad or an unsupported story "
+    "Select one numbered passage first. Write a lesson supported by that passage alone. "
+    "Copy any amount or model name exactly. Keep who said, asked or did what. "
+    'Return JSON {"status":"keep","passage":1,"takeaway":"..."} using its actual passage number. '
+    "For an ad or an unsupported story "
     'return {"status":"skip","reason":"promotion"} or use reason "insufficient_source".'
 )
 
@@ -406,15 +408,10 @@ def parse_item(item, index):
     return text
 
 
-def source_quote(value, description):
-    """A quote must occur verbatim within one source block, allowing whitespace variation."""
-    if isinstance(value, str):
-        quote = " ".join(value.split())
-        if quote:
-            pattern = r"(?<!\w)" + re.escape(quote) + r"(?!\w)"
-            if any(re.search(pattern, " ".join(line.split())) for line in description.splitlines()):
-                return quote
-    return ""
+def source_passages(description):
+    """Number sentences within source blocks, preserving list-item boundaries."""
+    return [part.strip() for line in description.splitlines()
+            for part in re.split(r"(?<=[.!?])\s+(?=[A-Z])", line) if part.strip()]
 
 
 def summarize_all(client, articles):
@@ -427,7 +424,8 @@ def summarize_all(client, articles):
     results = [None] * len(articles)
     for index in itertools.islice(order, MAX_REQUESTS_PER_DIGEST):
         article = articles[index]
-        story = {"title": article["title"], "description": article["description"][:MAX_STORY_CHARS]}
+        passages = source_passages(article["description"][:MAX_STORY_CHARS])
+        story = {"title": article["title"], "passages": dict(enumerate(passages, 1))}
         response = chat_complete(client, HARVEST_MODEL, [
             {"role": "system", "content": TAKEAWAY_INSTRUCTIONS},
             {"role": "user", "content": json.dumps(story)},
@@ -441,9 +439,10 @@ def summarize_all(client, articles):
             continue
         if lesson is None:
             continue
-        quote = source_quote(row.get("evidence"), story["description"])
-        if not quote or has_unsupported_identifiers(lesson, {"title": story["title"], "description": quote}):
-            print(f"[info] story {index + 1}: missing evidence or unsupported identifier")
+        number = row.get("passage")
+        if type(number) is not int or not 1 <= number <= len(passages):
+            continue
+        if has_unsupported_identifiers(lesson, {"title": "", "description": passages[number - 1]}):
             continue
         results[index] = lesson
     return results
