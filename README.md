@@ -6,9 +6,11 @@ AI news from TechCrunch, VentureBeat and The Rundown, delivered as short,
 practical lessons in one daily email.
 
 The app fetches recent articles, prepares the source text, generates teaching
-takeaways with Mistral, checks factual support and removes duplicate stories.
-Each takeaway is limited to 28 words. Duplicate checks use word overlap and
-the same Mistral model.
+takeaways with Groq, reviews each candidate against its cited source passage,
+and removes duplicate stories using word overlap. Each digest makes up to five
+draft requests, rotating through publishers, and one shared review request.
+Lessons are limited to 16 words. Publisher-confirmed editorial stories can
+fall back to their original headlines, capped at 16 words and labeled as headlines.
 
 Runs for free on GitHub Actions.
 
@@ -24,7 +26,7 @@ cp .env.example .env   # then fill in your values
 
 | Variable             | Value                                                              |
 | -------------------- | ------------------------------------------------------------------ |
-| `MISTRAL_API_KEY`    | from [console.mistral.ai](https://console.mistral.ai)              |
+| `GROQ_API_KEY`    | from [Groq API Keys](https://console.groq.com/keys)              |
 | `GMAIL_USER`         | Gmail address that sends the email                                 |
 | `GMAIL_APP_PASSWORD` | app password from [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords) — requires 2-step verification, never your real password |
 | `GMAIL_TO`           | recipient address(es), comma-separated                             |
@@ -69,7 +71,7 @@ video, one email every Sunday.
 ## Preview without sending
 
 Select the manual workflow preview input to generate takeaways for review.
-Locally, set `HARVEST_PREVIEW=1`; only `MISTRAL_API_KEY` is required.
+Locally, set `HARVEST_PREVIEW=1`; only `GROQ_API_KEY` is required.
 Preview HTML appears in workflow output.
 
 ### SMTP outcomes
