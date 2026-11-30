@@ -212,11 +212,38 @@ class LessonTests(unittest.TestCase):
 
     def test_review_budget_skips_long_evidence_without_truncating_it(self):
         article = {"source": "Example", "title": "Editorial", "editorial": True,
-                   "description": "Detail " * harvest.MAX_REVIEW_STORY_BYTES}
+                   "description": "影" * 1600}
         with patch.object(harvest, "chat_complete", return_value=keep("Draft.")) as request:
             self.assertEqual(harvest.summarize_all(None, [article], headline_fallback=True),
                              ["Headline: Editorial"])
         request.assert_called_once()
+
+    def test_review_shares_space_before_adding_alternatives(self):
+        articles = [{"source": name, "title": name, "description": "A" * 950 + ".\n" + "B" * 950 + "."}
+                    for name in ("First", "Second")]
+        drafts = completion(json.dumps({"status": "keep", "reason": "none", "candidates": [
+            {"passage": 1, "takeaway": "First draft."}, {"passage": 2, "takeaway": "Alternative."},
+        ]}))
+        with patch.object(harvest, "MAX_REVIEW_BYTES", 2500), patch.object(
+                harvest, "chat_complete", side_effect=[drafts, drafts, completion('{"1":1,"2":1}')]) as request:
+            self.assertEqual(harvest.summarize_all(None, articles), ["First draft."] * 2)
+        payload = request.call_args.args[2][1]["content"]
+        self.assertLessEqual(len(payload.encode()), 2500)
+        for story in json.loads(payload).values():
+            self.assertEqual(story["passages"], {"1": "A" * 950 + "."})
+            self.assertEqual(story["candidates"], [{"passage": 1, "takeaway": "First draft."}])
+
+    def test_failed_draft_reports_which_check_failed(self):
+        article = {"source": "Example", "title": "Editorial", "description": "Source."}
+        truncated = completion("{")
+        truncated.choices[0].finish_reason = "length"
+        for reply, reason in [(truncated, "output token limit"), (completion("{"), "malformed draft JSON"),
+                              (completion('{"status":"keep","candidates":[]}'), "expected one to three")]:
+            with self.subTest(reason=reason), contextlib.redirect_stdout(io.StringIO()) as log, patch.object(
+                    harvest, "chat_complete", return_value=reply) as request:
+                self.assertEqual(harvest.summarize_all(None, [article]), [None])
+                self.assertIn(reason, log.getvalue())
+                request.assert_called_once()
 
     def test_causal_wording_and_fallback_are_separate(self):
         source = "Sierra says outcome-based pricing helped double its run-rate revenue."
@@ -256,7 +283,7 @@ class LessonTests(unittest.TestCase):
     def test_publisher_order_cap_and_evidence_alignment(self):
         articles = [{"source": source, "title": str(i), "description": f"Source sentence {i}."}
                     for i, source in enumerate(["A", "A", "B", "C", "A"])]
-        def respond(client, model, messages):
+        def respond(client, model, messages, *, response_format=None):
             story = json.loads(messages[1]["content"])
             if messages[0]["content"] == harvest.REVIEW_INSTRUCTIONS:
                 return completion(json.dumps({story_id: 1 for story_id in story}))
@@ -349,10 +376,15 @@ class HarvestEntryPointTests(unittest.TestCase):
         provider = Mock()
         generation_replies = Mock(side_effect=replies)
 
-        def respond(*, model, messages, max_tokens):
+        def respond(*, model, messages, max_tokens, response_format=None):
             self.assertEqual(max_tokens, 2048)
             self.assertIn(messages[0]["content"],
                           (harvest.TAKEAWAY_INSTRUCTIONS, harvest.REVIEW_INSTRUCTIONS))
+            if messages[0]["content"] == harvest.TAKEAWAY_INSTRUCTIONS:
+                self.assertTrue(response_format.json_schema.strict)
+                self.assertEqual(response_format.type, "json_schema")
+            else:
+                self.assertIsNone(response_format)
             return generation_replies()
 
         provider.chat.complete.side_effect = respond

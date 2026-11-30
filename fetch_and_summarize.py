@@ -19,6 +19,7 @@ import feedparser
 import requests
 from dotenv import load_dotenv
 from mistralai.client import Mistral
+from mistralai.client.models import JSONSchema, ResponseFormat
 
 # domains are used to validate article links before they are hidden
 # behind clickable text in the email. A feed may list more than one
@@ -59,7 +60,7 @@ MAX_STORY_CHARS = 4000  # cap per-story text sent to the model
 HARVEST_MODEL = "openai/gpt-oss-120b"
 MAX_REQUESTS_PER_DIGEST = 6
 # Cap the evidence sent to the single review call, including JSON and titles.
-MAX_REVIEW_STORY_BYTES = 900
+MAX_REVIEW_BYTES = 4500
 # Space requests to ease bursts against the free token allowance.
 MIN_REQUEST_GAP = 35.0
 HTTP_TIMEOUT = 15
@@ -275,7 +276,7 @@ def is_rate_limited(exc):
     return "429" in text or "rate_limited" in text or "rate limit" in text
 
 
-def chat_complete(client, model, messages):
+def chat_complete(client, model, messages, *, response_format=None):
     """Send one request, spacing stories to respect the free allowance."""
     global _last_request_at
     wait = MIN_REQUEST_GAP - (time.monotonic() - _last_request_at)
@@ -283,7 +284,8 @@ def chat_complete(client, model, messages):
         time.sleep(wait)
     _last_request_at = time.monotonic()
     try:
-        return client.chat.complete(model=model, messages=messages, max_tokens=2048)
+        return client.chat.complete(model=model, messages=messages, max_tokens=2048,
+                                    response_format=response_format)
     except Exception as exc:
         status = getattr(exc, "status_code", None)
         if isinstance(status, int):
@@ -403,10 +405,25 @@ TAKEAWAY_INSTRUCTIONS = (
     "For a causal claim, copy a complete standalone source sentence of at most 16 words. "
     "If it is longer, offer a different point. Where possible include an alternative "
     "that makes no causal claim and uses no numbers. "
-    'Return {"status":"keep","candidates":[{"passage":1,"takeaway":"..."}]} using actual passage IDs. '
-    'For a promotion return {"status":"skip","reason":"promotion"}. '
-    'If no lesson is supported, use reason "insufficient_source".'
+    "For keep, give one to three candidates and reason none. For skip, give no candidates "
+    "and choose promotion or insufficient_source."
 )
+
+DRAFT_FORMAT = ResponseFormat(type="json_schema", json_schema=JSONSchema(
+    name="lesson_draft", strict=True, schema_definition={
+        "type": "object", "additionalProperties": False,
+        "required": ["status", "reason", "candidates"],
+        "properties": {
+            "status": {"type": "string", "enum": ["keep", "skip"]},
+            "reason": {"type": "string", "enum": ["none", "promotion", "insufficient_source"]},
+            "candidates": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["passage", "takeaway"],
+                "properties": {"passage": {"type": "integer"}, "takeaway": {"type": "string"}},
+            }},
+        },
+    },
+))
 
 
 def lesson_candidates(row, index):
@@ -417,8 +434,8 @@ def lesson_candidates(row, index):
             raise ValueError("invalid skip reason")
         print(f"[info] generation item {index}: excluded {row['reason']}")
         return []
-    if row.get("status") != "keep":
-        raise ValueError("expected keep or skip")
+    if row.get("status") != "keep" or row.get("reason", "none") != "none":
+        raise ValueError("invalid keep status or reason")
     candidates = row.get("candidates", [row])
     if not isinstance(candidates, list) or not 1 <= len(candidates) <= 3:
         raise ValueError("expected one to three candidates")
@@ -480,6 +497,29 @@ def response_json(response):
     return json.loads(strip_json_fence(content if isinstance(content, str) else ""))
 
 
+def pack_review(stories):
+    """Give each story a turn at each rank. Only include complete cited passages."""
+    batch = {}
+    for rank in range(3):
+        for story_id, story in stories.items():
+            if rank >= len(story["candidates"]):
+                continue
+            candidate = story["candidates"][rank]
+            number = candidate["passage"]
+            prior = batch.get(story_id, {"passages": {}, "candidates": []})
+            entry = {
+                "title": story["title"],
+                "passages": {**prior["passages"], number: story["passages"][number]},
+                "candidates": [*prior["candidates"], candidate],
+            }
+            trial = {**batch, story_id: entry}
+            if len(json.dumps(trial, ensure_ascii=False).encode()) <= MAX_REVIEW_BYTES:
+                batch = trial
+            else:
+                print(f"[info] story {story_id}: skipped candidate at review byte limit")
+    return batch
+
+
 def apply_review(client, review_batch, results):
     """Apply selections from one new request, using only the drafts we sent."""
     verdicts = response_json(chat_complete(client, HARVEST_MODEL, [
@@ -520,7 +560,7 @@ def summarize_all(client, articles, *, headline_fallback=False):
              for index in group if index is not None)
     results = [None] * len(articles)
     provider_error = None
-    review_batch = {}
+    stories_for_review = {}
     for index in itertools.islice(order, MAX_REQUESTS_PER_DIGEST - 1):
         article = articles[index]
         if headline_fallback and article.get("editorial"):
@@ -533,17 +573,23 @@ def summarize_all(client, articles, *, headline_fallback=False):
             response = chat_complete(client, HARVEST_MODEL, [
                 {"role": "system", "content": TAKEAWAY_INSTRUCTIONS},
                 {"role": "user", "content": json.dumps(story)},
-            ])
+            ], response_format=DRAFT_FORMAT)
         except RuntimeError as exc:
             if not headline_fallback:
                 raise
             provider_error = exc
             continue
+        if response.choices and getattr(response.choices[0], "finish_reason", None) == "length":
+            print(f"[info] story {index + 1}: draft reached output token limit")
+            continue
         try:
             row = response_json(response)
             candidates = lesson_candidates(row, index + 1)
-        except ValueError:
-            print(f"[info] story {index + 1}: invalid response")
+        except json.JSONDecodeError:
+            print(f"[info] story {index + 1}: missing or malformed draft JSON")
+            continue
+        except ValueError as exc:
+            print(f"[info] story {index + 1}: {exc}")
             continue
         if not candidates and row["reason"] == "promotion":
             results[index] = None
@@ -557,13 +603,9 @@ def summarize_all(client, articles, *, headline_fallback=False):
                 continue
             review_story["passages"][number] = passages[number - 1]
             review_story["candidates"].append({"takeaway": lesson, "passage": number})
-            if len(json.dumps(review_story, ensure_ascii=False).encode()) > MAX_REVIEW_STORY_BYTES:
-                review_story["candidates"].pop()
-                if all(item["passage"] != number for item in review_story["candidates"]):
-                    del review_story["passages"][number]
-                print(f"[info] story {index + 1} candidate {rank}: review evidence exceeds budget")
         if review_story["candidates"]:
-            review_batch[str(index + 1)] = review_story
+            stories_for_review[str(index + 1)] = review_story
+    review_batch = pack_review(stories_for_review)
     if review_batch and not provider_error:
         try:
             apply_review(client, review_batch, results)
