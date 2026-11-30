@@ -126,15 +126,37 @@ class LessonTests(unittest.TestCase):
     def test_word_limit_and_invalid_status(self):
         for n in (1, 16):
             text = " ".join(["word"] * n)
-            self.assertEqual(harvest.parse_item({"status": "keep", "takeaway": text}, 1), text)
+            self.assertEqual(harvest.validate_lesson({"passage": 1, "takeaway": text}, ["Source."]), text)
+        with self.assertRaises(ValueError):
+            harvest.validate_lesson({"passage": 1, "takeaway": "word " * 17}, ["Source."])
         for row in (None, {}, {"status": "skip", "reason": "unknown"},
-                    {"status": "keep", "takeaway": "word " * 17}):
+                    {"status": "keep", "candidates": []}, {"status": "keep", "candidates": [0] * 4}):
             with self.assertRaises(ValueError):
-                harvest.parse_item(row, 1)
+                harvest.lesson_candidates(row, 1)
+
+    def test_second_candidate_recovers_an_unsupported_identifier_and_context_reference(self):
+        articles = [
+            {"source": "TechCrunch AI", "title": "Sierra", "description": (
+                "Sierra said pricing helped double revenue to $400 million. "
+                "Sierra is also working on agent protocols with Meta, Stripe, and Walmart.")},
+            {"source": "VentureBeat AI", "title": "ML model tests", "description": (
+                "The teams that avoid it are not the ones with the fanciest models. "
+                "Before any ship decision, ask for the leakage audit.")},
+        ]
+        expected = ["Sierra is developing agent protocols with Meta, Stripe, and Walmart.",
+                    "Ask for a leakage audit before shipping an ML model."]
+        drafts = ["Sierra said pricing helped double revenue to $400M.",
+                  "The teams that avoid it are not the ones with the fanciest models."]
+        replies = [completion(json.dumps({"status": "keep", "candidates": [
+            {"passage": 1, "takeaway": draft}, {"passage": "2", "takeaway": good},
+        ]})) for draft, good in zip(drafts, expected, strict=True)]
+        with patch.object(harvest, "chat_complete", side_effect=replies) as request:
+            self.assertEqual(harvest.summarize_all(None, articles), expected)
+            self.assertEqual(request.call_count, len(articles))
 
     def test_causal_wording_and_fallback_are_separate(self):
         source = "Sierra says outcome-based pricing helped double its run-rate revenue."
-        article = {"source": "TechCrunch AI", "description": source,
+        article = {"source": "TechCrunch AI", "description": source, "editorial": True,
                    "title": " ".join(str(i) for i in range(20))}
         for draft, accepted in ((source, True), (source.replace("helped double", "alone doubled"), False),
                                 (source.replace("helped double", "prevented growth in"), False)):
@@ -145,6 +167,13 @@ class LessonTests(unittest.TestCase):
                     self.assertEqual(harvest.summarize_all(None, [article]), [source if accepted else None])
                     expected = source if accepted else "Headline: " + " ".join(map(str, range(16)))
                     self.assertEqual(harvest.summarize_all(None, [article], headline_fallback=True), [expected])
+
+    def test_unclassified_ad_with_rejected_keep_reply_has_no_headline(self):
+        article = {"source": "The Rundown AI", "title": "Spot your AI governance gaps",
+                   "description": "Vanta’s AI governance assessment is a free, 10-minute benchmark."}
+        reply = keep("Benchmark your AI governance maturity with Vanta’s 15-minute assessment.")
+        with patch.object(harvest, "chat_complete", return_value=reply):
+            self.assertEqual(harvest.summarize_all(None, [article], headline_fallback=True), [None])
 
     def test_explicit_ad_never_falls_back_and_unknown_outage_item_is_skipped(self):
         articles = [{"source": "Example", "title": title, "description": "Example article.",
