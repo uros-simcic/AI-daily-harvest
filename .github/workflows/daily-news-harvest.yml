@@ -47,6 +47,22 @@ jobs:
           articles = json.loads(raw)
           labels = ["Sierra", "Gemini tutorial", "ML testing", "Vanta ad"]
           assert len(articles) == len(labels)
+
+          # The frozen JSON preserves story text but omits newsletter section headings.
+          # Restore the publisher's headings for this issue without changing the frozen input.
+          issue = "https://therundownai.beehiiv.com/p/claude-helps-solve-math-s-biggest-open-problem"
+          sections = {
+              "🧠 Test Gemini 4 Neon on finding billing errors": "AI TRAINING",
+              "🔎 Spot your AI governance gaps": "PRESENTED BY VANTA",
+          }
+          matched = set()
+          for article in articles:
+              if article["source"] == "The Rundown AI" and article["url"] == issue:
+                  title = " ".join(article["title"].split())
+                  article["section_heading"] = sections[title]
+                  matched.add(title)
+          assert matched == sections.keys()
+
           client = harvest.build_client()
           lessons = harvest.summarize_all(client, articles)
 
