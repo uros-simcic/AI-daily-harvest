@@ -407,6 +407,8 @@ TAKEAWAY_INSTRUCTIONS = (
     "or surrounding text. For tutorials and checklists, name the action the reader can take. "
     "Select a numbered passage for each lesson and preserve who did, said or asked what. "
     "Copy numbers, units and model names exactly. Keep qualifiers such as some or may. "
+    "Name who made a disputed claim and copy the reporting verb. Describe survey selections as "
+    "reported use among respondents unless the passage explicitly says primary or exclusive. "
     "Tie research results to the named experiment or system. For policy changes, explain what "
     "users can do and retain any rollout status. Exclude author biographies. "
     "For a causal claim, copy a complete standalone source sentence of at most 16 words. "
@@ -469,6 +471,15 @@ SUBSET_IN_SOURCE = re.compile(r"\bsome of\b", re.I)
 SUBSET_IN_LESSON = re.compile(r"\b(?:some|part|subset|portion)\b", re.I)
 
 
+DISPUTED_ATTRIBUTION = re.compile(
+    r"\b([A-Z][\w’'-]*(?: [A-Z][\w’'-]*){0,3} (?:contended|denied|claimed|alleged))\b"
+)
+SURVEY_SELECTION = re.compile(r"\b(?:survey|respondents)\b.*\b(?:selected|chose)\b", re.I)
+SURVEY_SCOPE = re.compile(r"\b(?:survey\w*|respondents)\b", re.I)
+REPORTED_USE = re.compile(r"\b(?:use|used|using)\b", re.I)
+EXCLUSIVE_CHOICE = re.compile(r"\b(?:primary|sole|exclusive|only)\b", re.I)
+
+
 def validate_lesson(candidate, passages):
     if not isinstance(candidate, dict) or not isinstance(candidate.get("takeaway"), str):
         raise ValueError("expected a teaching takeaway")
@@ -487,6 +498,13 @@ def validate_lesson(candidate, passages):
         raise ValueError("reference needs surrounding context")
     if SUBSET_IN_SOURCE.search(passage) and not SUBSET_IN_LESSON.search(lesson):
         raise ValueError("source limits the claim to a subset")
+    attribution = DISPUTED_ATTRIBUTION.search(passage)
+    if attribution and not re.search(r"\b" + re.escape(attribution[1]) + r"\b", lesson):
+        raise ValueError("disputed claim needs its named source and reporting verb")
+    if SURVEY_SELECTION.search(passage) and not EXCLUSIVE_CHOICE.search(passage):
+        if (not SURVEY_SCOPE.search(lesson) or not REPORTED_USE.search(lesson)
+                or EXCLUSIVE_CHOICE.search(lesson)):
+            raise ValueError("survey selection must describe reported use without exclusivity")
     if CAUSAL_LANGUAGE.search(passage) or CAUSAL_LANGUAGE.search(lesson):
         if lesson != passage or not re.fullmatch(r".+[.!?]", passage):
             raise ValueError("causal wording differs or sentence incomplete")

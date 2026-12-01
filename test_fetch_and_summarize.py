@@ -137,6 +137,26 @@ class FeedSelectionTests(unittest.TestCase):
 
 
 class LessonTests(unittest.TestCase):
+    def test_preserves_attribution_and_survey_scope_from_preview(self):
+        cases = [
+            ("Jensen Huang contended that Nvidia had not sold restricted chips to customers "
+             "it believed would divert them to China.",
+             "Nvidia did not sell restricted chips to any customer believed to divert them to China.",
+             "Jensen Huang contended Nvidia did not sell restricted chips to suspected diverters."),
+            ("In the survey, 48% of respondents who named a platform they use in production selected Anthropic.",
+             "Nearly half of surveyed production users chose Anthropic as their platform.",
+             "48% of surveyed production platform respondents reported using Anthropic."),
+            ("In the survey, 48% of respondents who named a platform they use in production selected Anthropic.",
+             "48% of surveyed respondents reported using Anthropic as their primary platform.",
+             "48% of surveyed production platform respondents reported using Anthropic."),
+        ]
+        for passage, rejected, accepted in cases:
+            with self.subTest(rejected=rejected):
+                with self.assertRaises(ValueError):
+                    harvest.validate_lesson({"passage": 1, "takeaway": rejected}, [passage])
+                self.assertEqual(harvest.validate_lesson({"passage": 1, "takeaway": accepted}, [passage]),
+                                 (accepted, 1))
+
     def test_rejects_an_unnamed_subject_and_a_dropped_subset(self):
         cases = [
             ("Divija Kota works on privacy evaluation practices for AI systems.",
