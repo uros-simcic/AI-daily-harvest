@@ -123,7 +123,60 @@ class LooksLikeFeedTests(unittest.TestCase):
         self.assertFalse(looks_like_feed(body, "text/html; charset=utf-8"))
 
 
+class FeedSelectionTests(unittest.TestCase):
+    def test_venturebeat_skips_author_profiles_from_the_fallback(self):
+        article = "https://venturebeat.com/orchestration/privacy-testing"
+        profile = "https://venturebeat.com/author/divija-kota"
+        entries = [(profile, "Divija Kota"), (article, "Privacy testing")]
+        rss = ("<rss version='2.0'><channel>" + "".join(
+            f"<item><title>{title}</title><link>{url}</link><description>Source.</description></item>"
+            for url, title in entries
+        ) + "</channel></rss>").encode()
+        with patch.object(harvest, "download_feed", side_effect=[None, rss, None]):
+            self.assertEqual([item["url"] for item in harvest.fetch_articles()], [article])
+
+
 class LessonTests(unittest.TestCase):
+    def test_rejects_an_unnamed_subject_and_a_dropped_subset(self):
+        cases = [
+            ("Divija Kota works on privacy evaluation practices for AI systems.",
+             "She works on privacy evaluation practices for AI systems."),
+            ("Vinod Vaikuntanathan called some of the online speculation wrong.",
+             "Vinod Vaikuntanathan called the online speculation wrong."),
+        ]
+        for source, draft in cases:
+            with self.subTest(draft=draft):
+                self.assertEqual(harvest.validate_lesson({"passage": 1, "takeaway": source}, [source]),
+                                 (source, 1))
+                with self.assertRaises(ValueError):
+                    harvest.validate_lesson({"passage": 1, "takeaway": draft}, [source])
+
+    def test_review_can_choose_specific_chemistry_and_google_policy_lessons(self):
+        cases = [
+            ("AI chemistry experiments",
+             "Human chemists intervened to tweak the experimental plans.",
+             "AI needs human input but can dramatically reduce labor effort.",
+             "Human chemists revised the AI-designed chemistry experiment plans."),
+            ("Google search policy",
+             "Google is rolling out a separate control for Search activity used in AI training.",
+             "Google will decouple search history from AI training data usage.",
+             "Google is rolling out a separate opt-out for AI training on Search history."),
+        ]
+        articles = [{"source": "TechCrunch AI", "title": title, "description": source}
+                    for title, source, _, _ in cases]
+        replies = [completion(json.dumps({"status": "keep", "candidates": [
+            {"passage": 1, "takeaway": generic}, {"passage": 1, "takeaway": specific},
+        ]})) for _, _, generic, specific in cases]
+        replies.append(completion('{"1":2,"2":2}'))
+        with contextlib.redirect_stdout(io.StringIO()) as log, patch.object(
+                harvest, "chat_complete", side_effect=replies) as request:
+            self.assertEqual(harvest.summarize_all(None, articles), [case[-1] for case in cases])
+        payload = json.loads(request.call_args.args[2][1]["content"])
+        for index, (_, source, _, specific) in enumerate(cases, 1):
+            self.assertEqual(payload[str(index)]["passages"]["1"], source)
+            self.assertIn(specific, log.getvalue())
+        self.assertIn('"passage_excerpt"', log.getvalue())
+
     def test_word_limit_and_invalid_status(self):
         for n in (1, 16):
             text = " ".join(["word"] * n)
@@ -351,7 +404,8 @@ def keep(text):
 
 
 class HarvestEntryPointTests(unittest.TestCase):
-    def run_harvest(self, replies, error=None, preview=False, all_skipped=False, partial=False):
+    def run_harvest(self, replies, error=None, preview=False, all_skipped=False, partial=False,
+                    prepared=False):
         """Run the real script using fake feeds/provider/mail and isolated state."""
         script = Path(harvest.__file__).resolve()
         articles = [
@@ -426,7 +480,21 @@ class HarvestEntryPointTests(unittest.TestCase):
                             smtp.assert_not_called()
                             self.assertEqual(state.read_bytes(), initial_seen)
                             return generation_replies.call_count
-                        runpy.run_path(str(script), run_name="__main__")
+                        if prepared:
+                            delivery = Path(directory) / "delivery.json"
+                            with patch.dict(os.environ, {"HARVEST_DELIVERY_FILE": str(delivery)}):
+                                runpy.run_path(str(script), run_name="__main__")
+                                smtp.assert_not_called()
+                                self.assertEqual(state.read_bytes(), initial_seen)
+                                calls = generation_replies.call_count
+                                del os.environ["GROQ_API_KEY"]
+                                with patch.dict(os.environ, {"HARVEST_SEND_PREPARED": "1"}):
+                                    with self.assertRaises(SystemExit) as stopped:
+                                        runpy.run_path(str(script), run_name="__main__")
+                                    self.assertIsNone(stopped.exception.code)
+                                self.assertEqual(generation_replies.call_count, calls)
+                        else:
+                            runpy.run_path(str(script), run_name="__main__")
                         mail = smtp.return_value.__enter__.return_value
                         mail.sendmail.assert_called_once()
                         if any(isinstance(reply, RuntimeError) for reply in replies):
@@ -463,7 +531,7 @@ class HarvestEntryPointTests(unittest.TestCase):
         self.assertEqual(self.run_harvest(replies, all_skipped=True), 2)
 
     def test_delivery_and_preview(self):
-        for options in ({}, {"partial": True}, {"preview": True}):
+        for options in ({}, {"partial": True}, {"preview": True}, {"prepared": True}):
             with self.subTest(options=options):
                 replies = [keep("A supported source about inference memory."),
                            keep("A different source about robot actuators."), completion('{"1":1,"2":1}')]
