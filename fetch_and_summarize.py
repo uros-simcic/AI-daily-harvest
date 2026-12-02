@@ -460,10 +460,16 @@ def lesson_candidates(row, index):
     return candidates
 
 
-def source_passages(description):
-    """Number sentences within source blocks, preserving list-item boundaries."""
-    return [part.strip() for line in description.splitlines()
-            for part in re.split(r"(?<=[.!?])\s+(?=[A-Z])", line) if part.strip()]
+def source_passages(description, *, section_heading=""):
+    """Number source sentences, using the lead for tutorials with labeled steps."""
+    passages = [part.strip() for line in description.splitlines()
+                for part in re.split(r"(?<=[.!?])\s+(?=[A-Z])", line) if part.strip()]
+    if section_heading == "AI TRAINING":
+        # Individual steps can refer to inputs named only in the introduction.
+        for index, passage in enumerate(passages[1:], 1):
+            if re.match(r"step[- ]by[- ]step(?:\s*:|$)", passage, re.I):
+                return passages[:index]
+    return passages
 
 
 CAUSAL_LANGUAGE = re.compile(
@@ -655,7 +661,8 @@ def summarize_all(client, articles, *, headline_fallback=False):
             results[index] = headline(article)
         if provider_error or not article["description"].strip():
             continue
-        passages = source_passages(article["description"][:MAX_STORY_CHARS])
+        passages = source_passages(article["description"][:MAX_STORY_CHARS],
+                                   section_heading=article.get("section_heading", ""))
         story = {"title": article["title"], "passages": dict(enumerate(passages, 1))}
         try:
             response = chat_complete(client, HARVEST_MODEL, [
