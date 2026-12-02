@@ -396,9 +396,10 @@ def has_unsupported_identifiers(text, article):
     source = article["title"] + " " + article["description"][:MAX_STORY_CHARS]
     # Match currency and magnitude together, including thousands separators.
     pattern = r"[$€£]?\b\w+(?:[.%-]\w+|,\d{3})*%?(?: (?:thousand|million|billion|trillion)\b)?"
-    source_tokens = set(re.findall(pattern, source))
+    # Publishers and models can use different spaces between an amount and its unit.
+    source_tokens = set(re.findall(pattern, " ".join(source.split())))
     return any(any(ch.isdigit() for ch in token) and token not in source_tokens
-               for token in re.findall(pattern, text))
+               for token in re.findall(pattern, " ".join(text.split())))
 
 
 TAKEAWAY_INSTRUCTIONS = (
@@ -415,7 +416,8 @@ TAKEAWAY_INSTRUCTIONS = (
     "If these details exceed 16 words, choose a different supported point. "
     "Tie research results to the named experiment or system. For policy changes, explain what "
     "users can do and retain any rollout status. Exclude author biographies. "
-    "For a causal claim, copy a complete standalone source sentence of at most 16 words. "
+    "For verification steps, name the record or value to check. "
+    "For causal or reported majority/minority claims, copy a complete source sentence of at most 16 words. "
     "If it is longer, offer a different point. Where possible include an alternative "
     "that makes no causal claim and uses no numbers. "
     "For keep, give one to three candidates and reason none. For skip, give no candidates "
@@ -468,9 +470,15 @@ CAUSAL_LANGUAGE = re.compile(
 )
 
 
+REPORTED_GROUP_CLAIM = re.compile(
+    r"\b(?:said|reported|argued|claimed|contended|found)\b.*?\b(?:majority|minority) of\b", re.I
+)
+
 CONTEXT_REFERENCE = re.compile(
     r"^(?:it|they|he|she)\b|\b(?:who|that) avoids? it\b|"
-    r"\b(?:this|that) (?:information|data)\b(?!\s*[:=])", re.I
+    r"\b(?:this|that) (?:information|data)\b(?!\s*[:=])|"
+    r"^(?:check|verify|inspect|review)\b.*\b(?:those|these|identified|flagged|highlighted) (?:spots|items|locations)\b"
+    r"(?: yourself)?(?: before (?:trusting|relying on) [^.!?]+)?[.!?]?$", re.I
 )
 SUBSET_IN_SOURCE = re.compile(r"\bsome of\b", re.I)
 SUBSET_IN_LESSON = re.compile(r"\b(?:some|part|subset|portion)\b", re.I)
@@ -521,9 +529,10 @@ def validate_lesson(candidate, passages):
         if (not SURVEY_SCOPE.search(lesson) or not REPORTED_USE.search(lesson)
                 or EXCLUSIVE_CHOICE.search(lesson)):
             raise ValueError("survey selection must describe reported use without exclusivity")
-    if CAUSAL_LANGUAGE.search(passage) or CAUSAL_LANGUAGE.search(lesson):
+    if (CAUSAL_LANGUAGE.search(passage) or CAUSAL_LANGUAGE.search(lesson)
+            or REPORTED_GROUP_CLAIM.search(passage)):
         if lesson != passage or not re.fullmatch(r".+[.!?]", passage):
-            raise ValueError("causal wording differs or sentence incomplete")
+            raise ValueError("causal or reported group claim needs the complete source sentence")
     return lesson, number
 
 
@@ -532,7 +541,9 @@ REVIEW_INSTRUCTIONS = (
     "For each candidate check the numbered passage it cites. Reject changed actors, actions, attribution, "
     "causality or certainty. Reject a claim about all cases when the evidence covers only a subset, "
     "and reject general claims drawn from a single experiment. Reject biographies and generic "
-    "points that omit the story's useful detail. For a tutorial or policy change prefer the "
+    "points that omit the story's useful detail. In reported claims distinguish the speaker from "
+    "the group doing the action. Reject checking instructions that leave the object unnamed. "
+    "For a tutorial or policy change prefer the "
     "accurate, concrete action a reader can take and retain any rollout status. "
     "Select the most useful accurate, standalone candidate. Return only a JSON object mapping "
     'each story ID to its one-based candidate number, e.g. {"1":2,"3":0}. '

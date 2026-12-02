@@ -137,6 +137,25 @@ class FeedSelectionTests(unittest.TestCase):
 
 
 class LessonTests(unittest.TestCase):
+    def test_reported_group_keeps_the_actor_and_scope(self):
+        passage = ("Sierra co-founder Clay Bavor argued that despite the popular belief that "
+                   "AI-powered CX companies are replacing humans in contact centers, "
+                   "a majority of its customers are reassigning roles to existing employees.")
+        draft = "Clay Bavor argued AI CX reassigns roles rather than replaces humans."
+        with self.assertRaisesRegex(ValueError, "reported group claim"):
+            harvest.validate_lesson({"passage": 1, "takeaway": draft}, [passage])
+        short = "Clay Bavor argued a majority of Sierra customers reassign existing employees."
+        self.assertEqual(harvest.validate_lesson({"passage": 1, "takeaway": short}, [short]), (short, 1))
+
+    def test_verification_step_names_the_evidence(self):
+        passage = "Check two or three of those spots yourself before you rely on them."
+        draft = "Check two or three identified spots yourself before trusting Gemini’s output."
+        with self.assertRaisesRegex(ValueError, "surrounding context"):
+            harvest.validate_lesson({"passage": 1, "takeaway": draft}, [passage])
+        concrete = "Check flagged items against the bank payment rows."
+        self.assertEqual(harvest.validate_lesson({"passage": 1, "takeaway": concrete}, [concrete]),
+                         (concrete, 1))
+
     def test_watch_lesson_must_stand_alone(self):
         vague = "Users can adjust the app’s access to this information in the watch’s settings."
         with self.assertRaisesRegex(ValueError, "surrounding context"):
@@ -593,6 +612,16 @@ class SourceEvidenceTests(unittest.TestCase):
         self.assertTrue(harvest.has_unsupported_identifiers("It used A100 chips.", article))
         self.assertTrue(harvest.has_unsupported_identifiers("It was 19% faster.", article))
         self.assertFalse(harvest.has_unsupported_identifiers("Blackwell was used.", article))
+
+    def test_currency_spacing_from_live_draft(self):
+        source = {"title": "", "description": "Sierra raised $1.75 billion in a Series F round, doubling its valuation to $30 billion."}
+        draft = "Sierra raised $1.75\u202fbillion Series\u202fF, doubling valuation to $30\u202fbillion."
+        self.assertFalse(harvest.has_unsupported_identifiers(draft, source))
+        source["description"] = source["description"].replace(" billion", "\u00a0billion")
+        self.assertFalse(harvest.has_unsupported_identifiers(draft, source))
+        for wrong in ("$1.75B", "€1.75\u202fbillion", "$1.75\u202fmillion"):
+            with self.subTest(wrong=wrong):
+                self.assertTrue(harvest.has_unsupported_identifiers(wrong, source))
 
     def test_currency_and_magnitude_must_match_as_a_unit(self):
         source = {"title": "Sierra", "description": "Run-rate revenue reached $400 million."}
