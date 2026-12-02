@@ -543,6 +543,7 @@ REVIEW_INSTRUCTIONS = (
     "and reject general claims drawn from a single experiment. Reject biographies and generic "
     "points that omit the story's useful detail. In reported claims distinguish the speaker from "
     "the group doing the action. Reject checking instructions that leave the object unnamed. "
+    "For instructions to delete records, require both the source file or dataset and which records to remove. "
     "For a tutorial or policy change prefer the "
     "accurate, concrete action a reader can take and retain any rollout status. "
     "Select the most useful accurate, standalone candidate. Return only a JSON object mapping "
