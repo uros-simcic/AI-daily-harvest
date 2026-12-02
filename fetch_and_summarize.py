@@ -474,6 +474,16 @@ REPORTED_GROUP_CLAIM = re.compile(
     r"\b(?:said|reported|argued|claimed|contended|found)\b.*?\b(?:majority|minority) of\b", re.I
 )
 
+ROW_DELETION = re.compile(
+    r"\b(?:delete|remove|drop)\s+(?P<selection>[^,;.!?]*?\b(?:rows?|records?|payments?|entries)\b)"
+    r"(?P<rest>[^,;.!?]*)", re.I
+)
+NAMED_DATASET = re.compile(
+    r"\bfrom\s+(?:(?:the|your|a|an)\s+)?(?P<name>(?!(?:the|your|a|an)\b)[\w-]+(?:\s+[\w-]+){0,2}?)"
+    r"\s+(?:CSV|file|table|spreadsheet|dataset|statement|export)\b", re.I
+)
+
+
 CONTEXT_REFERENCE = re.compile(
     r"^(?:it|they|he|she)\b|\b(?:who|that) avoids? it\b|"
     r"\b(?:this|that) (?:information|data)\b(?!\s*[:=])|"
@@ -511,6 +521,15 @@ def validate_lesson(candidate, passages):
     passage = passages[number - 1]
     if has_unsupported_identifiers(lesson, {"title": "", "description": passage}):
         raise ValueError("unsupported identifier")
+    deletion = ROW_DELETION.search(lesson)
+    if deletion:
+        dataset = NAMED_DATASET.search(deletion["rest"])
+        selection = deletion["selection"].lower().split()[:-1]
+        generic = {"a", "all", "any", "every", "some", "the", "these", "those"}
+        if not dataset or not set(selection).difference(generic):
+            raise ValueError("row deletion needs a selection and a named dataset")
+        if not re.search(r"\b" + re.escape(dataset["name"]) + r"\b", passage, re.I):
+            raise ValueError("deletion dataset name missing from cited passage")
     if CONTEXT_REFERENCE.search(lesson):
         raise ValueError("reference needs surrounding context")
     if SUBSET_IN_SOURCE.search(passage) and not SUBSET_IN_LESSON.search(lesson):

@@ -137,6 +137,17 @@ class FeedSelectionTests(unittest.TestCase):
 
 
 class LessonTests(unittest.TestCase):
+    def test_row_deletion_names_the_selection_and_dataset(self):
+        passage = "Delete every bank row that isn’t a payment to the utility. Start Gemini 4 Neon."
+        for vague in ("Delete non‑utility rows, then ask Gemini 4 Neon for month‑by‑month usage table.",
+                      "Remove rows from the bank CSV.", "Drop duplicate records from the file.",
+                      "Remove non-utility payments from the payroll CSV."):
+            with self.subTest(vague=vague), self.assertRaises(ValueError):
+                harvest.validate_lesson({"passage": 1, "takeaway": vague}, [passage])
+        clear = "Remove non-utility payments from the bank CSV."
+        self.assertEqual(harvest.validate_lesson({"passage": 1, "takeaway": clear}, [passage]),
+                         (clear, 1))
+
     def test_reported_group_keeps_the_actor_and_scope(self):
         passage = ("Sierra co-founder Clay Bavor argued that despite the popular belief that "
                    "AI-powered CX companies are replacing humans in contact centers, "
