@@ -313,6 +313,31 @@ class LessonTests(unittest.TestCase):
                 self.assertEqual(harvest.summarize_all(None, articles, headline_fallback=True),
                                  ["Headline: Editorial"])
 
+    def test_training_lesson_uses_the_introduction_before_steps(self):
+        intro = ("Use Gemini 4 Neon to compare electricity bills with bank payments "
+                 "and find billing errors.")
+        step = "Start a Gemini 4 Neon chat, set Thinking to High, attach files, request month-by-month table."
+        article = {"source": "The Rundown AI", "title": "Test Gemini 4 Neon on finding billing errors",
+                   "section_heading": "AI TRAINING",
+                   "description": f"{intro} Step-by-step: {step}"}
+        candidates = [{"passage": 2, "takeaway": step}, {"passage": 1, "takeaway": intro}]
+        drafts = completion(json.dumps({"status": "keep", "candidates": candidates}))
+        with patch.object(harvest, "chat_complete", side_effect=[drafts, completion('{"1":1}')]) as request:
+            self.assertEqual(harvest.summarize_all(None, [article]), [intro])
+        draft_payload, review_payload = [json.loads(call.args[2][1]["content"])
+                                         for call in request.call_args_list]
+        self.assertEqual(draft_payload["passages"], {"1": intro})
+        self.assertEqual(review_payload["1"]["candidates"], candidates[1:])
+
+    def test_training_uses_all_passages_when_there_is_no_lead(self):
+        for text in ("One tip. Another tip.", "Step-by-step: Open the tool. Enter the prompt."):
+            with self.subTest(text=text):
+                self.assertEqual(harvest.source_passages(text, section_heading="AI TRAINING"),
+                                 harvest.source_passages(text))
+        text = "One tip. Step-by-step: Open the tool."
+        self.assertEqual(harvest.source_passages(text, section_heading="RESEARCH"),
+                         ["One tip.", "Step-by-step: Open the tool."])
+
     def test_publisher_sponsor_label_skips_generation_review_and_fallback(self):
         ad = {"source": "The Rundown AI", "title": "Spot your AI governance gaps",
               "description": "Take the assessment.", "editorial": True,
