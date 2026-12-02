@@ -42,14 +42,22 @@ sent articles are remembered in `seen_titles.txt`.
 
 ## Daily schedule
 
-The workflow in `.github/workflows/daily-news-harvest.yml` runs every day
-at 05:19 UTC (GitHub cron is best-effort, so the actual start can drift).
-Changes to that workflow file must land as a merge commit by the repo
-owner. Squash or a GitHub App merge rebinds the schedule actor and
-the daily job stops.
-Add the same four variables as repository secrets under
-*Settings → Secrets and variables → Actions*, then trigger a first run
-manually from the *Actions* tab to check everything works.
+The workflow starts at 05:19 UTC, with a second trigger at 09:47 UTC.
+GitHub can delay or drop either trigger. Both use the Ljubljana calendar day and
+only one can run at a time for the production branch. Before contacting Gmail,
+the workflow records a delivery attempt. A later run for the same day skips
+before calling Groq. An interrupted or uncertain attempt requires checking
+delivery before any manual recovery.
+
+Merge workflow changes using a merge commit from the repository owner's GitHub
+session. Add the four variables above as repository secrets under
+**Settings → Secrets and variables → Actions**.
+
+For an independent missed-delivery alert, create a daily cron check on
+[Healthchecks.io](https://healthchecks.io/docs/cron/) for `19 5 * * *` UTC with a
+4-hour, 58-minute grace period and an email notification. Save its ping URL as the
+`HARVEST_HEALTHCHECK_URL` Actions secret. The workflow pings only after Gmail
+accepts the digest. A day without eligible stories also produces no ping.
 
 The sent-articles list is carried between runs by the Actions cache.
 

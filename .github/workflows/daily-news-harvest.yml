@@ -8,6 +8,7 @@ on:
     # scheduled runs stop. Merge this file as a merge commit,
     # logged in as the repo owner. Never squash.
     - cron: "19 5 * * *"
+    - cron: "47 9 * * *"  # backup when the first run did not reach delivery
   # manual runs from the actions tab, for testing
   workflow_dispatch:
     inputs:
@@ -16,24 +17,55 @@ on:
         type: boolean
         default: false
 
-# the job only needs to read the repo, nothing more
 permissions:
   contents: read
+  actions: read  # check for an earlier delivery attempt
 
 jobs:
   send-harvest:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || (github.event_name == 'workflow_dispatch' && inputs.preview)
+    concurrency:
+      group: daily-harvest-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      HARVEST_PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && '1' || '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: check today's delivery
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          day=$(TZ=Europe/Ljubljana date +%F)
+          echo "day=$day" >> "$GITHUB_OUTPUT"
+          if [[ "$HARVEST_PREVIEW" == 1 ]]; then
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          attempted=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/artifacts?name=harvest-delivery-$day&per_page=100" \
+            --jq ".artifacts[] | select(.expired == false and .workflow_run.head_branch == \"$DEFAULT_BRANCH\") | .id")
+          if [[ -n "$attempted" ]]; then
+            echo "A delivery attempt for $day already exists. Skipping before Groq."
+          else
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v7
+        if: steps.gate.outputs.proceed == 'true'
 
       - uses: actions/setup-python@v6
+        if: steps.gate.outputs.proceed == 'true'
         with:
           python-version: "3.12"
           cache: pip
 
       - name: restore list of already sent articles
-        uses: actions/cache@v6
+        if: steps.gate.outputs.proceed == 'true'
+        uses: actions/cache/restore@v6
         with:
           path: seen_titles.txt
           # unique key per run + prefix restore: the newest list is
@@ -41,13 +73,60 @@ jobs:
           key: seen-titles-${{ github.run_id }}
           restore-keys: seen-titles-
 
-      - run: pip install -r requirements.txt
+      - if: steps.gate.outputs.proceed == 'true'
+        run: pip install -r requirements.txt
 
-      - name: fetch, summarize and send
+      - name: fetch and prepare the digest
+        id: prepare
+        if: steps.gate.outputs.proceed == 'true'
         env:
-          HARVEST_PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && '1' || '0' }}
+          HARVEST_DELIVERY_FILE: ${{ runner.temp }}/harvest-delivery.json
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           GMAIL_TO: ${{ secrets.GMAIL_TO }}
+        shell: bash
+        run: |
+          python fetch_and_summarize.py
+          if [[ -s "$HARVEST_DELIVERY_FILE" ]]; then
+            printf '%s\n' "$GITHUB_RUN_ID" > "$RUNNER_TEMP/harvest-delivery-attempt.txt"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: record delivery attempt before contacting Gmail
+        if: steps.prepare.outputs.ready == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: harvest-delivery-${{ steps.gate.outputs.day }}
+          path: ${{ runner.temp }}/harvest-delivery-attempt.txt
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: send the prepared digest
+        id: delivery
+        if: steps.prepare.outputs.ready == 'true'
+        env:
+          HARVEST_SEND_PREPARED: "1"
+          HARVEST_DELIVERY_FILE: ${{ runner.temp }}/harvest-delivery.json
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          GMAIL_TO: ${{ secrets.GMAIL_TO }}
         run: python fetch_and_summarize.py
+
+      - name: save the sent-story history
+        if: steps.delivery.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: seen_titles.txt
+          key: seen-titles-${{ github.run_id }}
+
+      - name: report SMTP acceptance to the delivery monitor
+        if: always() && steps.delivery.outcome == 'success'
+        env:
+          HARVEST_HEALTHCHECK_URL: ${{ secrets.HARVEST_HEALTHCHECK_URL }}
+        shell: bash
+        run: |
+          if [[ -n "$HARVEST_HEALTHCHECK_URL" ]]; then
+            curl --fail --silent --max-time 10 "$HARVEST_HEALTHCHECK_URL" > /dev/null ||
+              echo "::warning::Could not report delivery to the independent monitor."
+          fi
