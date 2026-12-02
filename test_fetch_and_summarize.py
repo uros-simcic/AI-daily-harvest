@@ -137,6 +137,29 @@ class FeedSelectionTests(unittest.TestCase):
 
 
 class LessonTests(unittest.TestCase):
+    def test_watch_lesson_must_stand_alone(self):
+        vague = "Users can adjust the app’s access to this information in the watch’s settings."
+        with self.assertRaisesRegex(ValueError, "surrounding context"):
+            harvest.validate_lesson({"passage": 1, "takeaway": vague}, [vague])
+        source = "Claude on Apple Watch can access the user's reminders, location, and calendar."
+        lesson = "Claude on Apple Watch can access reminders, location, and calendar."
+        self.assertEqual(harvest.validate_lesson({"passage": 1, "takeaway": lesson}, [source]), (lesson, 1))
+
+    def test_gpu_survey_keeps_sample_and_spending_category(self):
+        source = ("Among 114 October respondents whose organizations reserve capacity, "
+                  "31% said over a quarter of their AI compute spending went to unused capacity.")
+        cases = [
+            ("VentureBeat survey: 31% of organizations with reserved GPU capacity waste over a quarter of AI spend.",
+             "survey sample"),
+            ("31% of 114 respondents reported spending over a quarter of AI spending on unused capacity.",
+             "spending category"),
+        ]
+        for lesson, reason in cases:
+            with self.subTest(lesson=lesson), self.assertRaisesRegex(ValueError, reason):
+                harvest.validate_lesson({"passage": 1, "takeaway": lesson}, [source])
+        good = "31% of 114 respondents attributed over a quarter of AI compute spending to unused capacity."
+        self.assertEqual(harvest.validate_lesson({"passage": 1, "takeaway": good}, [source]), (good, 1))
+
     def test_preserves_attribution_and_survey_scope_from_preview(self):
         cases = [
             ("Jensen Huang contended that Nvidia had not sold restricted chips to customers "

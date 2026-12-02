@@ -409,6 +409,10 @@ TAKEAWAY_INSTRUCTIONS = (
     "Copy numbers, units and model names exactly. Keep qualifiers such as some or may. "
     "Name who made a disputed claim and copy the reporting verb. Describe survey selections as "
     "reported use among respondents unless the passage explicitly says primary or exclusive. "
+    "Name the product and the data or action. If a sentence relies on the preceding one, "
+    "choose a passage that names its subject and use a point that passage supports by itself. "
+    "For survey percentages, retain the sample size when given and the exact spending category. "
+    "If these details exceed 16 words, choose a different supported point. "
     "Tie research results to the named experiment or system. For policy changes, explain what "
     "users can do and retain any rollout status. Exclude author biographies. "
     "For a causal claim, copy a complete standalone source sentence of at most 16 words. "
@@ -465,7 +469,8 @@ CAUSAL_LANGUAGE = re.compile(
 
 
 CONTEXT_REFERENCE = re.compile(
-    r"^(?:it|they|he|she)\b|\b(?:who|that) avoids? it\b", re.I
+    r"^(?:it|they|he|she)\b|\b(?:who|that) avoids? it\b|"
+    r"\b(?:this|that) (?:information|data)\b(?!\s*[:=])", re.I
 )
 SUBSET_IN_SOURCE = re.compile(r"\bsome of\b", re.I)
 SUBSET_IN_LESSON = re.compile(r"\b(?:some|part|subset|portion)\b", re.I)
@@ -478,6 +483,10 @@ SURVEY_SELECTION = re.compile(r"\b(?:survey|respondents)\b.*\b(?:selected|chose)
 SURVEY_SCOPE = re.compile(r"\b(?:survey\w*|respondents)\b", re.I)
 REPORTED_USE = re.compile(r"\b(?:use|used|using)\b", re.I)
 EXCLUSIVE_CHOICE = re.compile(r"\b(?:primary|sole|exclusive|only)\b", re.I)
+
+
+SURVEY_SAMPLE = re.compile(r"\b([\d,]+) (?:[A-Za-z]+ ){0,2}respondents\b", re.I)
+COMPUTE_SPENDING = re.compile(r"\b(?:AI[ -]+)?compute (?:spend(?:ing)?|costs?|budgets?)\b", re.I)
 
 
 def validate_lesson(candidate, passages):
@@ -501,6 +510,13 @@ def validate_lesson(candidate, passages):
     attribution = DISPUTED_ATTRIBUTION.search(passage)
     if attribution and not re.search(r"\b" + re.escape(attribution[1]) + r"\b", lesson):
         raise ValueError("disputed claim needs its named source and reporting verb")
+    if "%" in lesson:
+        sample = SURVEY_SAMPLE.search(passage)
+        if sample and not re.search(r"\b" + re.escape(sample[1]) + r" respondents\b", lesson, re.I):
+            raise ValueError("percentage needs its survey sample")
+        metric = COMPUTE_SPENDING.search(passage)
+        if metric and not re.search(r"\b" + re.escape(metric[0]) + r"\b", lesson, re.I):
+            raise ValueError("percentage needs the cited compute spending category")
     if SURVEY_SELECTION.search(passage) and not EXCLUSIVE_CHOICE.search(passage):
         if (not SURVEY_SCOPE.search(lesson) or not REPORTED_USE.search(lesson)
                 or EXCLUSIVE_CHOICE.search(lesson)):
