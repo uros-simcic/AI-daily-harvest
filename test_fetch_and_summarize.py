@@ -224,229 +224,244 @@ class LessonTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     harvest.validate_lesson({"passage": 1, "takeaway": draft}, [source])
 
-    def test_review_can_choose_specific_chemistry_and_google_policy_lessons(self):
-        cases = [
-            ("AI chemistry experiments",
-             "Human chemists intervened to tweak the experimental plans.",
-             "AI needs human input but can dramatically reduce labor effort.",
-             "Human chemists revised the AI-designed chemistry experiment plans."),
-            ("Google search policy",
-             "Google is rolling out a separate control for Search activity used in AI training.",
-             "Google will decouple search history from AI training data usage.",
-             "Google is rolling out a separate opt-out for AI training on Search history."),
-        ]
-        articles = [{"source": "TechCrunch AI", "title": title, "description": source}
-                    for title, source, _, _ in cases]
-        replies = [completion(json.dumps({"status": "keep", "candidates": [
-            {"passage": 1, "takeaway": generic}, {"passage": 1, "takeaway": specific},
-        ]})) for _, _, generic, specific in cases]
-        replies.append(completion('{"1":2,"2":2}'))
-        with contextlib.redirect_stdout(io.StringIO()) as log, patch.object(
-                harvest, "chat_complete", side_effect=replies) as request:
-            self.assertEqual(harvest.summarize_all(None, articles), [case[-1] for case in cases])
-        payload = json.loads(request.call_args.args[2][1]["content"])
-        for index, (_, source, _, specific) in enumerate(cases, 1):
-            self.assertEqual(payload[str(index)]["passages"]["1"], source)
-            self.assertIn(specific, log.getvalue())
-        self.assertIn('"passage_excerpt"', log.getvalue())
+    def test_training_uses_the_lead_before_steps(self):
+        intro = "Use Gemini to compare electricity bills with bank payments."
+        self.assertEqual(harvest.source_passages(intro + " Step-by-step: Upload both files.",
+                                                 section_heading="AI TRAINING"), [intro])
+        unlabelled = "Step-by-step: Open the tool. Enter the prompt."
+        self.assertEqual(harvest.source_passages(unlabelled, section_heading="AI TRAINING"),
+                         harvest.source_passages(unlabelled))
 
-    def test_word_limit_and_invalid_status(self):
-        for n in (1, 16):
-            text = " ".join(["word"] * n)
-            self.assertEqual(harvest.validate_lesson({"passage": 1, "takeaway": text}, ["Source."]), (text, 1))
-        with self.assertRaises(ValueError):
-            harvest.validate_lesson({"passage": 1, "takeaway": "word " * 17}, ["Source."])
-        for row in (None, {}, {"status": "skip", "reason": "unknown"},
-                    {"status": "keep", "candidates": []}, {"status": "keep", "candidates": [0] * 4}):
-            with self.assertRaises(ValueError):
-                harvest.lesson_candidates(row, 1)
+    def test_limit_and_reserved_labels(self):
+        for text in ("word " * 17, "Headline: A fake fallback", "See https://example.com"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                harvest.validate_lesson({"passage": 1, "takeaway": text}, ["Source."])
+        text = " ".join(["word"] * 16)
+        self.assertEqual(harvest.validate_lesson({"passage": 1, "takeaway": text}, ["Source."]), (text, 1))
 
-    def test_second_candidate_recovers_an_unsupported_identifier_and_context_reference(self):
-        articles = [
-            {"source": "TechCrunch AI", "title": "Sierra", "description": (
-                "Sierra said pricing helped double revenue to $400 million. "
-                "Sierra is also working on agent protocols with Meta, Stripe, and Walmart.")},
-            {"source": "VentureBeat AI", "title": "ML model tests", "description": (
-                "The teams that avoid it are not the ones with the fanciest models. "
-                "Before any ship decision, ask for the leakage audit.")},
-        ]
-        expected = ["Sierra is developing agent protocols with Meta, Stripe, and Walmart.",
-                    "Ask for a leakage audit before shipping an ML model."]
-        drafts = ["Sierra said pricing helped double revenue to $400M.",
-                  "The teams that avoid it are not the ones with the fanciest models."]
-        replies = [completion(json.dumps({"status": "keep", "candidates": [
-            {"passage": 1, "takeaway": draft}, {"passage": "2", "takeaway": good},
-        ]})) for draft, good in zip(drafts, expected, strict=True)]
-        replies.append(completion('{"1":1,"2":1}'))
-        with patch.object(harvest, "chat_complete", side_effect=replies) as request:
-            self.assertEqual(harvest.summarize_all(None, articles), expected)
-            self.assertEqual(request.call_count, len(articles) + 1)
+    def test_selection_uses_a_complete_passage_and_ignores_credit_lines(self):
+        story = {"title": "Library launch", "passages": {
+            1: "Credit: Library launch photographer.", 2: "Acme released an editor users can download.",
+            3: "Some observers wondered who might use the editor."}}
+        evidence = harvest.choose_passage(story)
+        self.assertEqual(evidence["passage"], story["passages"][2])
+        self.assertEqual(evidence["number"], 2)
+        self.assertIsNone(harvest.choose_passage({"title": "Headline only", "passages": {}}))
 
-    def test_batch_review_can_reject_changed_actors_and_select_an_alternative(self):
-        sierra = "Sierra is developing agent protocols with Meta, Stripe, and Walmart."
-        gemini = "Ask Gemini for the PDF page and line or bank row behind each finding."
-        articles = [
-            {"source": "TechCrunch AI", "title": "Sierra", "description": sierra},
-            {"source": "The Rundown AI", "title": "Gemini billing tutorial", "description": gemini},
-        ]
-        wrong = ["Stripe and Walmart are developing agent protocols without Sierra.",
-                 "Gemini asks users to cite PDF pages and bank rows before using billing results."]
-        replies = [completion(json.dumps({"status": "keep", "candidates": [
-            {"passage": 1, "takeaway": bad}, {"passage": 1, "takeaway": good},
-        ]})) for bad, good in zip(wrong, (sierra, gemini), strict=True)]
-        replies.append(completion('{"1":2,"2":2}'))
-        with patch.object(harvest, "chat_complete", side_effect=replies) as request:
-            self.assertEqual(harvest.summarize_all(None, articles), [sierra, gemini])
-        payload = json.loads(request.call_args.args[2][1]["content"])
-        for index, evidence in enumerate((sierra, gemini), 1):
-            self.assertEqual(payload[str(index)]["candidates"][0],
-                             {"takeaway": wrong[index - 1], "passage": 1})
-            self.assertEqual(payload[str(index)]["passages"], {"1": evidence})
-        self.assertEqual(request.call_count, 3)
+    def test_outage_and_invalid_review_only_allow_editorial_headlines(self):
+        articles = [{"source": "Example", "title": " ".join(["Long"] * 18), "editorial": editorial,
+                     "description": "Publishers report useful findings."} for editorial in (True, False)]
+        articles.append({**articles[0], "section_heading": "Presented by Acme"})
+        expected = ["Headline: " + " ".join(["Long"] * 16), None, None]
+        drafts = {k: {"kind": "editorial", "lessons": ["Publishers report useful findings."]} for k in ("1", "2")}
+        for replies in ([RuntimeError("outage")], [drafts, {}],
+                        [drafts, {"1": True, "2": 8}], [drafts, RuntimeError("outage")],
+                        [{"1": {"kind": "unknown"}, "2": {}}]):
+            with self.subTest(replies=replies), patch.object(harvest, "request_rows", side_effect=replies):
+                self.assertEqual(harvest.summarize_all(None, articles, headline_fallback=True), expected)
 
-    def test_invalid_review_cannot_publish_unverified_drafts(self):
-        articles = [{"source": "Example", "title": "Editorial", "editorial": True,
-                     "description": "Evidence."}]
-        for bad_review in ("invalid JSON", '{"1":true}', '{"1":2}', '{}', '{"2":1}'):
-            with self.subTest(review=bad_review), patch.object(harvest, "chat_complete", side_effect=[
-                    keep("Draft."), completion(bad_review)]):
-                self.assertEqual(harvest.summarize_all(None, articles, headline_fallback=True),
-                                 ["Headline: Editorial"])
+    def test_sponsorship_in_either_phase_prevents_fallback(self):
+        article = {"source": "Example", "title": "Product story", "editorial": True,
+                   "description": "Read the free analytics benchmark."}
+        for replies in ([{"1": {"kind": "promotion", "lessons": []}}],
+                        [{"1": {"kind": "editorial", "lessons": ["Free analytics benchmark."]}}, {"1": -1}]):
+            with patch.object(harvest, "request_rows", side_effect=replies):
+                self.assertEqual(harvest.summarize_all(None, [article], headline_fallback=True), [None])
 
-    def test_training_lesson_uses_the_introduction_before_steps(self):
-        intro = ("Use Gemini 4 Neon to compare electricity bills with bank payments "
-                 "and find billing errors.")
-        step = "Start a Gemini 4 Neon chat, set Thinking to High, attach files, request month-by-month table."
-        article = {"source": "The Rundown AI", "title": "Test Gemini 4 Neon on finding billing errors",
-                   "section_heading": "AI TRAINING",
-                   "description": f"{intro} Step-by-step: {step}"}
-        candidates = [{"passage": 2, "takeaway": step}, {"passage": 1, "takeaway": intro}]
-        drafts = completion(json.dumps({"status": "keep", "candidates": candidates}))
-        with patch.object(harvest, "chat_complete", side_effect=[drafts, completion('{"1":1}')]) as request:
-            self.assertEqual(harvest.summarize_all(None, [article]), [intro])
-        draft_payload, review_payload = [json.loads(call.args[2][1]["content"])
-                                         for call in request.call_args_list]
-        self.assertEqual(draft_payload["passages"], {"1": intro})
-        self.assertEqual(review_payload["1"]["candidates"], candidates[1:])
+    def test_rotation_and_request_ceiling(self):
+        articles = [{"source": name, "title": str(i), "description": "This is a verified fact."}
+                    for i, name in enumerate(("A", "A", "A", "B", "B", "C", "C"))]
+        def respond(client, prompt, stories, name, shape):
+            self.assertEqual(list(stories), ["1", "4", "6", "2", "5"])
+            return {k: {"kind": "editorial", "lessons": ["A verified fact."]} for k in stories}
+        with patch.object(harvest, "MAX_REQUESTS_PER_DIGEST", 1), patch.object(
+                harvest, "request_rows", side_effect=respond) as request:
+            with self.assertRaisesRegex(RuntimeError, "request limit"):
+                harvest.summarize_all(None, articles)
+            self.assertEqual(request.call_count, 1)
 
-    def test_training_uses_all_passages_when_there_is_no_lead(self):
-        for text in ("One tip. Another tip.", "Step-by-step: Open the tool. Enter the prompt."):
-            with self.subTest(text=text):
-                self.assertEqual(harvest.source_passages(text, section_heading="AI TRAINING"),
-                                 harvest.source_passages(text))
-        text = "One tip. Step-by-step: Open the tool."
-        self.assertEqual(harvest.source_passages(text, section_heading="RESEARCH"),
-                         ["One tip.", "Step-by-step: Open the tool."])
+    def test_rejects_malformed_and_truncated_provider_replies(self):
+        for payload, reason in [("[]", "stop"), ("{", "stop"), ("{}", "length")]:
+            reply = completion(payload)
+            reply.choices[0].finish_reason = reason
+            with patch.object(harvest, "chat_complete", return_value=reply), self.assertRaises(ValueError):
+                harvest.request_rows(None, "test", {"1": {}}, "check_lessons", {"type": "integer"})
 
-    def test_publisher_sponsor_label_skips_generation_review_and_fallback(self):
-        ad = {"source": "The Rundown AI", "title": "Spot your AI governance gaps",
-              "description": "Take the assessment.", "editorial": True,
-              "section_heading": "Presented   by Vanta"}
-        story = {"source": "The Rundown AI", "title": "Gemini billing tutorial",
-                 "description": "Ask for the bank row.", "section_heading": "AI TRAINING"}
-        with patch.object(harvest, "MAX_REQUESTS_PER_DIGEST", 2), patch.object(
-                harvest, "chat_complete", side_effect=[
-                    keep("Ask for the bank row."), completion('{"2":1}'),
-                ]) as request:
-            self.assertEqual(harvest.summarize_all(None, [ad, story], headline_fallback=True),
-                             [None, "Ask for the bank row."])
+
+# Short excerpts from the two fixed releases. The bad drafts reproduce observed errors.
+# Indices are local to a digest. The writer never receives an expected answer.
+DECEMBER = [
+    ("Cursor", "OpenAI reverses Cursor cutoff after new deal with SpaceX",
+     "keeps OpenAI models available in Grok Build (formerly Cursor) and will expand access to Astra models",
+     ["OpenAI models", "Cursor"], "news",
+     "Developers retain access to OpenAI models in Cursor, now called Grok Build.",
+     "OpenAI reversed the Cursor cutoff after new agreement with SpaceX"),
+    ("Sanders", "Bernie Sanders calls on Congress",
+     "legislation is passed that pauses advanced AI and bans superintelligence,” Sanders said.",
+     ["Sanders", "superintelligence"], "news",
+     "Bernie Sanders called for legislation to pause advanced AI and ban superintelligence.",
+     "Push for legislation pausing advanced AI and banning superintelligence."),
+    ("Gemini Live", "Google unveils Gemini 4 Live",
+     "initial audio latency to 0.39 seconds—more than three times faster than its predecessor—while pricing active audio at roughly $0.023 per minute combined.",
+     ["initial audio latency", "0.39"], "news",
+     "Gemini 4 Live delivers 0.39 seconds initial audio latency, costing about $0.023 per active audio minute.",
+     "Use Gemini 4 Live for faster audio, latency 0.39 s, cost $0.023/min."),
+    ("NSA", "NSA cites AI discoveries in encryption warning",
+     "told owners, operators and vendors of national security systems to speed up their move to post-quantum cryptography immediately.",
+     ["post-quantum"], "news",
+     "NSA urged national security systems owners, operators and vendors to accelerate post-quantum migration.",
+     "Accelerate post-quantum migration; NSA cited AI discoveries urging faster shift."),
+    ("Ergo", "Amazon goes open-weight with fast, cheap Ergo",
+     "Amazon just released Ergo, an open-weight AI (free to download and run)",
+     ["Ergo", "open-weight"], "news",
+     "Companies can download Amazon’s open-weight Ergo model and run it themselves.",
+     "Headline: Amazon goes open-weight with fast, cheap Ergo"),
+]
+ORIGINAL = [
+    ("Sierra", "Sierra doubles valuation",
+     "The company late last month said its outcome-based pricing model has helped it double its run-rate revenue to $400 million within five months.",
+     ["outcome-based pricing", "run-rate revenue"], "news",
+     "Sierra said outcome-based pricing helped double run-rate revenue to $400 million within five months.",
+     "Sierra’s outcome-based pricing doubled run-rate revenue to $400 million within five months."),
+    ("Gemini billing", "Test Gemini 4 Neon on finding billing errors",
+     "you’ll put Google’s new Gemini 4 Neon to work on an everyday job: reading a year of electricity bills against your bank’s payment history",
+     ["Gemini 4 Neon", "electricity bills"], "tutorial",
+     "Ask Gemini 4 Neon to compare electricity bills with bank payments to find billing errors.",
+     "Gemini 4 Neon asks users to compare electricity bills with bank payments."),
+    ("VentureBeat", "Your ML model passed every test. Here’s what those tests might have missed",
+     "Before any ship decision, ask for the leakage audit: How was the eval set constructed",
+     ["leakage"], "tutorial",
+     "Before deploying an ML model, audit training and evaluation data for leakage.",
+     "Check those spots yourself before trusting the output."),
+    ("Vanta", "Spot your AI governance gaps", "Take the assessment .", [], "promotion", None, None),
+]
+
+
+class ReleaseReplayTests(unittest.TestCase):
+    def replay(self, cases, articles=None):
+        if articles is None:
+            articles = [{"source": "Example", "title": title, "description": title + " — " + quote,
+                         "url": f"https://example.org/{i}", "editorial": True}
+                        for i, (_, title, quote, *_) in enumerate(cases, 1)]
+
+        def response(client, prompt, stories, name, shape):
+            if name == "write_lessons":
+                for key, evidence in stories.items():
+                    case = cases[int(key) - 1]
+                    self.assertNotEqual(case[0], "Vanta")
+                    self.assertIn(case[2], evidence["passage"])
+                return {k: {"kind": "editorial", "lessons": [cases[int(k)-1][6], cases[int(k)-1][5]]}
+                        for k in stories}
+            for key, evidence in stories.items():
+                self.assertEqual(evidence["candidates"], [cases[int(key) - 1][5]])
+            return {k: 1 for k in stories}
+
+        with patch.object(harvest, "request_rows", side_effect=response) as request:
+            actual = harvest.summarize_all(None, articles, headline_fallback=True)
         self.assertEqual(request.call_count, 2)
-        for call in request.call_args_list:
-            self.assertNotIn(ad["title"], call.args[2][1]["content"])
+        self.assertEqual(actual, [case[5] for case in cases])
+        self.assertEqual(sum(bool(x and x.startswith("Headline: ")) for x in actual), 0)
+        kept = [{**a, "summary": result} for a, result in zip(articles, actual) if result]
+        rendered = harvest.build_html(kept)
+        for a in kept:
+            self.assertLessEqual(len(a["summary"].split()), 16)
+            self.assertIn(f'href="{a["url"]}"', rendered)
+        return actual
 
-    def test_review_promotion_clears_headline_fallback(self):
-        ad = {"source": "Example", "title": "Sponsored demo", "editorial": True,
-              "description": "Buy a subscription."}
-        with patch.object(harvest, "chat_complete", side_effect=[
-                keep("Buy a subscription."), completion('{"1":-1}')]):
-            self.assertEqual(harvest.summarize_all(None, [ad], headline_fallback=True), [None])
+    def test_december_digest(self):
+        self.replay(DECEMBER)
 
-    def test_review_budget_skips_long_evidence_without_truncating_it(self):
-        article = {"source": "Example", "title": "Editorial", "editorial": True,
-                   "description": "影" * 1600}
-        with patch.object(harvest, "chat_complete", return_value=keep("Draft.")) as request:
-            self.assertEqual(harvest.summarize_all(None, [article], headline_fallback=True),
-                             ["Headline: Editorial"])
-        request.assert_called_once()
+    def test_original_digest(self):
+        self.replay(ORIGINAL)
 
-    def test_review_shares_space_before_adding_alternatives(self):
-        articles = [{"source": name, "title": name, "description": "A" * 950 + ".\n" + "B" * 950 + "."}
-                    for name in ("First", "Second")]
-        drafts = completion(json.dumps({"status": "keep", "reason": "none", "candidates": [
-            {"passage": 1, "takeaway": "First draft."}, {"passage": 2, "takeaway": "Alternative."},
-        ]}))
-        with patch.object(harvest, "MAX_REVIEW_BYTES", 2500), patch.object(
-                harvest, "chat_complete", side_effect=[drafts, drafts, completion('{"1":1,"2":1}')]) as request:
-            self.assertEqual(harvest.summarize_all(None, articles), ["First draft."] * 2)
-        payload = request.call_args.args[2][1]["content"]
-        self.assertLessEqual(len(payload.encode()), 2500)
-        for story in json.loads(payload).values():
-            self.assertEqual(story["passages"], {"1": "A" * 950 + "."})
-            self.assertEqual(story["candidates"], [{"passage": 1, "takeaway": "First draft."}])
+    def test_gemini_measurements_can_stand_separately(self):
+        passage = "Gemini 4 Live cuts " + DECEMBER[2][2]
+        for lesson in ("Initial audio latency for Gemini 4 Live is 0.39 seconds.",
+                       "Gemini 4 Live costs roughly $0.023 per active audio minute."):
+            harvest.validate_lesson({"passage": 1, "takeaway": lesson}, [passage])
+        for bad in ("Gemini 4 Live has 0.39 seconds audio latency.",
+                    "Gemini 4 Live has 0.39 milliseconds initial audio latency.",
+                    "Gemini 4 Live costs $0.023 per active audio minute.",
+                    "Gemini 4 Live costs roughly $0.023 per minute."):
+            with self.assertRaises(ValueError):
+                harvest.validate_lesson({"passage": 1, "takeaway": bad}, [passage])
 
-    def test_failed_draft_reports_which_check_failed(self):
-        article = {"source": "Example", "title": "Editorial", "description": "Source."}
-        truncated = completion("{")
-        truncated.choices[0].finish_reason = "length"
-        for reply, reason in [(truncated, "output token limit"), (completion("{"), "malformed draft JSON"),
-                              (completion('{"status":"keep","candidates":[]}'), "expected one to three")]:
-            with self.subTest(reason=reason), contextlib.redirect_stdout(io.StringIO()) as log, patch.object(
-                    harvest, "chat_complete", return_value=reply) as request:
+    def test_explicit_alias_is_carried_into_the_reviewed_lesson(self):
+        evidence = {"title": "Atlas keeps its developer tools", "passage":
+                    "The agreement keeps Studio models available in Bright Desk (formerly Atlas)."}
+        self.assertEqual(harvest.checked_draft("Developers retain Studio models in Bright Desk.", evidence),
+                         "Developers retain Studio models in Bright Desk (formerly Atlas).")
+
+    def test_clipped_measurement_keeps_its_initial_scope(self):
+        evidence = {"title": "New speech system", "passage":
+                    "Voice Studio cuts initial audio latency to 0.39 seconds—faster than its predecessor."}
+        self.assertEqual(harvest.checked_draft(harvest.source_alternative(evidence), evidence),
+                         "Voice Studio cuts initial audio latency to 0.39 seconds.")
+
+    def test_scope_and_pace_survive_shortening_a_publisher_advisory(self):
+        evidence = {"title": "NSA issues advisory", "passage":
+                    "The National Security Agency on Wednesday told owners, operators and vendors of national "
+                    "security systems to speed up their move to post-quantum cryptography immediately."}
+        result = harvest.checked_draft(harvest.source_alternative(evidence), evidence)
+        self.assertEqual(result, "NSA told owners, operators and vendors of national security systems to "
+                                 "accelerate post-quantum cryptography migration immediately.")
+        self.assertEqual(len(result.split()), 16)
+
+    def test_exact_measurements_keep_conditions_and_attribution(self):
+        title = "Acme Studio speeds up speech"
+        lead = "Acme Studio cuts median audio latency to 1.4 seconds"
+        tail = "—two times faster than its predecessor"
+        def quote(text):
+            return harvest.direct_measurement({"title": title, "passage": text})
+        self.assertEqual(quote(lead + tail + "."), "“" + lead + ".”")
+        for text in (lead + tail + " on a single benchmark.", lead + tail + " according to Acme.",
+                     lead + tail + "—only on paid plans.", "Acme claims " + lead + tail + ".",
+                     lead.replace("1.4 seconds", "about 1.4 seconds") + tail + "."):
+            self.assertIsNone(quote(text))
+
+    def test_promotion_or_failed_review_cannot_unlock_a_measurement(self):
+        passage = "Acme Studio cuts median audio latency to 1.4 seconds—two times faster than its predecessor."
+        article = {"title": "Acme Studio speeds up speech", "description": passage, "source": "Example"}
+        rows = {"1": {"kind": "editorial", "lessons": [passage.split("—")[0] + "."]}}
+        for verdict in ({"1": -1}, {}, {"1": False}):
+            with patch.object(harvest, "request_rows", side_effect=[rows, verdict]):
                 self.assertEqual(harvest.summarize_all(None, [article]), [None])
-                self.assertIn(reason, log.getvalue())
-                request.assert_called_once()
 
-    def test_causal_wording_and_fallback_are_separate(self):
-        source = "Sierra says outcome-based pricing helped double its run-rate revenue."
-        article = {"source": "TechCrunch AI", "description": source, "editorial": True,
-                   "title": " ".join(str(i) for i in range(20))}
-        for draft, accepted in ((source, True), (source.replace("helped double", "alone doubled"), False),
-                                (source.replace("helped double", "prevented growth in"), False)):
-            for number in (1, "1"):
-                row = {"status": "keep", "passage": number, "takeaway": draft}
-                for fallback in (False, True):
-                    with self.subTest(draft=draft, number=number, fallback=fallback), patch.object(
-                            harvest, "chat_complete", side_effect=[
-                                completion(json.dumps(row)), completion('{"1":1}'),
-                            ]) as request:
-                        expected = source if accepted else harvest.headline(article) if fallback else None
-                        self.assertEqual(harvest.summarize_all(
-                            None, [article], headline_fallback=fallback), [expected])
-                        self.assertEqual(request.call_count, 2 if accepted else 1)
+    def test_near_duplicate_scope_requires_unambiguous_source_usage(self):
+        lesson = "Check the duplicate fraction before deployment."
+        self.assertEqual(harvest.preserve_duplicate_scope(lesson, "What fraction are near-duplicates?"),
+                         "Check the near-duplicate fraction before deployment.")
+        self.assertEqual(harvest.preserve_duplicate_scope(lesson, "Check duplicates and near-duplicates."), lesson)
 
-    def test_unclassified_ad_with_rejected_keep_reply_has_no_headline(self):
-        article = {"source": "The Rundown AI", "title": "Spot your AI governance gaps",
-                   "description": "Vanta’s AI governance assessment is a free, 10-minute benchmark."}
-        reply = keep("Benchmark your AI governance maturity with Vanta’s 15-minute assessment.")
-        with patch.object(harvest, "chat_complete", return_value=reply):
-            self.assertEqual(harvest.summarize_all(None, [article], headline_fallback=True), [None])
+    def test_passive_proposal_needs_the_named_speaker(self):
+        evidence = {"passage": DECEMBER[1][2], "title": DECEMBER[1][1]}
+        with self.assertRaisesRegex(ValueError, "proponent"):
+            harvest.checked_draft("Legislation would pause advanced AI and ban superintelligence.", evidence)
 
-    def test_explicit_ad_never_falls_back_and_unknown_outage_item_is_skipped(self):
-        articles = [{"source": "Example", "title": title, "description": "Example article.",
-                     "editorial": editorial} for title, editorial in
-                    [("Ad", True), ("Editorial", True), ("Unknown", False)]]
-        replies = [completion('{"status":"skip","reason":"promotion"}'), RuntimeError("outage")]
-        with patch.object(harvest, "chat_complete", side_effect=replies) as request:
-            self.assertEqual(harvest.summarize_all(None, articles, headline_fallback=True),
-                             [None, "Headline: Editorial", None])
-            self.assertEqual(request.call_count, 2)
+    def test_nonimperative_advisory_still_needs_its_audience(self):
+        _, title, passage, _, kind, _, _ = DECEMBER[3]
+        with self.assertRaisesRegex(ValueError, "systems"):
+            harvest.checked_draft("NSA advised faster post-quantum migration.",
+                                  {"passage": passage, "title": title, "kind": kind, "anchors": ["post-quantum"]})
 
-    def test_publisher_order_cap_and_evidence_alignment(self):
-        articles = [{"source": source, "title": str(i), "description": f"Source sentence {i}."}
-                    for i, source in enumerate(["A", "A", "B", "C", "A"])]
-        def respond(client, model, messages, *, response_format=None):
-            story = json.loads(messages[1]["content"])
-            if messages[0]["content"] == harvest.REVIEW_INSTRUCTIONS:
-                return completion(json.dumps({story_id: 1 for story_id in story}))
-            quote = story["passages"]["1"] if story["title"] != "2" else "Source sentence 0."
-            return completion(json.dumps({"status": "keep", "takeaway": quote, "passage": 1}))
-        with patch.object(harvest, "MAX_REQUESTS_PER_DIGEST", 4), patch.object(
-                harvest, "chat_complete", side_effect=respond) as request:
-            self.assertEqual(harvest.summarize_all(Mock(), articles),
-                             ["Source sentence 0.", None, None, "Source sentence 3.", None])
-        self.assertEqual([json.loads(call.args[2][1]["content"])["title"]
-                          for call in request.call_args_list[:-1]], ["0", "2", "3"])
-        self.assertEqual(request.call_count, 4)
+    def test_recorded_live_sierra_drafts_cannot_be_published(self):
+        evidence = {"title": ORIGINAL[0][1], "passage": ORIGINAL[0][2], "number": 6}
+        for draft in (
+            "Sierra said its outcome-based pricing model doubled run-rate revenue to $400 million within five months.",
+            "Sierra reported outcome-based pricing drove run-rate revenue up to $400 million within five months.",
+        ):
+            with self.subTest(draft=draft), self.assertRaisesRegex(ValueError, "causal strength"):
+                harvest.checked_draft(draft, evidence)
+
+    def test_reported_contribution_requires_the_reporting_verb(self):
+        with self.assertRaisesRegex(ValueError, "attribution"):
+            harvest.validate_lesson({"passage": 1, "takeaway":
+                "Outcome-based pricing helped double Sierra’s run-rate revenue."}, [ORIGINAL[0][2]])
+
+    def test_keeps_quoted_proposal_separate_from_preceding_report(self):
+        passages = harvest.source_passages('Other countries are developing AI. “We should pause,” the senator said.')
+        self.assertEqual(len(passages), 2)
+        self.assertEqual(passages[1], '“We should pause,” the senator said.')
 
 
 class RateLimitTests(unittest.TestCase):
@@ -497,10 +512,6 @@ def completion(text):
     ])
 
 
-def keep(text):
-    return completion(json.dumps({"status": "keep", "takeaway": text, "passage": 1}))
-
-
 class HarvestEntryPointTests(unittest.TestCase):
     def run_harvest(self, replies, error=None, preview=False, all_skipped=False, partial=False,
                     prepared=False):
@@ -528,15 +539,11 @@ class HarvestEntryPointTests(unittest.TestCase):
         provider = Mock()
         generation_replies = Mock(side_effect=replies)
 
-        def respond(*, model, messages, max_tokens, response_format=None):
-            self.assertEqual(max_tokens, 2048)
-            self.assertIn(messages[0]["content"],
-                          (harvest.TAKEAWAY_INSTRUCTIONS, harvest.REVIEW_INSTRUCTIONS))
-            if messages[0]["content"] == harvest.TAKEAWAY_INSTRUCTIONS:
-                self.assertTrue(response_format.json_schema.strict)
-                self.assertEqual(response_format.type, "json_schema")
-            else:
-                self.assertIsNone(response_format)
+        def respond(*, model, messages, max_tokens, response_format, retries, **kwargs):
+            self.assertEqual(model, harvest.HARVEST_MODEL)
+            self.assertIsNone(retries)
+            self.assertTrue(response_format.json_schema.strict)
+            self.assertEqual(response_format.type, "json_schema")
             return generation_replies()
 
         provider.chat.complete.side_effect = respond
@@ -615,25 +622,25 @@ class HarvestEntryPointTests(unittest.TestCase):
     def test_429_stops_after_one_call(self):
         self.assertEqual(self.run_harvest([RuntimeError("429")]), 1)
 
-    def test_generation_outage_uses_headlines_for_unreviewed_drafts(self):
-        replies = [keep("A supported source about inference memory."), RuntimeError("unavailable")]
-        self.assertEqual(self.run_harvest(replies), 2)
+    @staticmethod
+    def drafts():
+        return completion(json.dumps({
+            "1": {"kind": "editorial", "lessons": ["A supported source about inference memory."]},
+            "2": {"kind": "editorial", "lessons": ["A different source about robot actuators."]},
+        }))
 
     def test_review_outage_uses_headlines(self):
-        replies = [keep("A supported source about inference memory."),
-                   keep("A different source about robot actuators."), RuntimeError("unavailable")]
-        self.assertEqual(self.run_harvest(replies), 3)
+        self.assertEqual(self.run_harvest([self.drafts(), RuntimeError("unavailable")]), 2)
 
     def test_promotions_and_unclassified_malformed_rows_send_nothing(self):
-        replies = [completion('{"status":"skip","reason":"promotion"}'), completion("not JSON")]
-        self.assertEqual(self.run_harvest(replies, all_skipped=True), 2)
+        reply = completion('{"1":{"kind":"promotion","lessons":[]},"2":{}}')
+        self.assertEqual(self.run_harvest([reply], all_skipped=True), 1)
 
     def test_delivery_and_preview(self):
         for options in ({}, {"partial": True}, {"preview": True}, {"prepared": True}):
             with self.subTest(options=options):
-                replies = [keep("A supported source about inference memory."),
-                           keep("A different source about robot actuators."), completion('{"1":1,"2":1}')]
-                self.assertEqual(self.run_harvest(replies, **options), 3)
+                replies = [self.drafts(), completion('{"1":1,"2":1}')]
+                self.assertEqual(self.run_harvest(replies, **options), 2)
 
 
 class SourceEvidenceTests(unittest.TestCase):

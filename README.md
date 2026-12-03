@@ -5,12 +5,16 @@
 AI news from TechCrunch, VentureBeat and The Rundown, delivered as short,
 practical lessons in one daily email.
 
-The app fetches recent articles, prepares the source text, generates teaching
-takeaways with Groq, reviews each candidate against its cited source passage,
-and removes duplicate stories using word overlap. Each digest makes up to five
-draft requests, rotating through publishers, and one shared review request.
-Lessons are limited to 16 words. Publisher-confirmed editorial stories can
-fall back to their original headlines, capped at 16 words and labeled as headlines.
+The app rotates between publishers to select up to five stories. The app selects
+one publisher passage per story before calling Groq. Groq writes short
+alternatives from the selected passages in one batched request and reviews
+the locally validated wording in a second request using `openai/gpt-oss-120b`. The app caps the digest at six requests and stops
+on provider errors. When the reviewer accepts no paraphrase, a directly
+quoted measurement can pass a separate local check of the named subject,
+metric, value, units and surrounding qualifiers. Logs identify this path.
+Every linked lesson is at most 16 words. Confirmed editorial
+stories can use a labeled original title of up to 16 words. The log counts
+lessons, headline fallbacks and omitted stories separately.
 
 Runs for free on GitHub Actions.
 
