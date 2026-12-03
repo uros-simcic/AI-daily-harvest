@@ -2,26 +2,21 @@
 
 [![Daily News Harvest](https://github.com/uros-simcic/AI-daily-harvest/actions/workflows/daily-news-harvest.yml/badge.svg)](https://github.com/uros-simcic/AI-daily-harvest/actions/workflows/daily-news-harvest.yml)
 
-AI news, delivered daily: articles from TechCrunch, VentureBeat and
-The Rundown, fetched via RSS, summarized to two sentences each by Mistral,
-and delivered as one email every morning. Runs for free on GitHub Actions —
-no server needed.
+AI news from TechCrunch, VentureBeat and The Rundown, delivered as short,
+practical lessons in one daily email.
 
-## How it works
+The app rotates between publishers to select up to five stories. The app selects
+one publisher passage per story before calling Groq. Groq writes short
+alternatives from the selected passages in one batched request and reviews
+the locally validated wording in a second request using `openai/gpt-oss-120b`. The app caps the digest at six requests and stops
+on provider errors. When the reviewer accepts no paraphrase, a directly
+quoted measurement can pass a separate local check of the named subject,
+metric, value, units and surrounding qualifiers. Logs identify this path.
+Every linked lesson is at most 16 words. Confirmed editorial
+stories can use a labeled original title of up to 16 words. The log counts
+lessons, headline fallbacks and omitted stories separately.
 
-1. **Fetch** — pulls the latest entries from each source's RSS feed.
-   Feeds are downloaded with a timeout and parsed with feedparser; a dead
-   feed is skipped, the others still deliver.
-2. **Filter** — article links must be https on the source's own domain,
-   anything else is dropped. Articles already sent on a previous day are
-   skipped (fingerprint: first six words of the title), so reposts with
-   small title edits don't show up twice.
-3. **Summarize** — one Mistral call per article turns title + feed
-   description into a two-sentence summary. If a call fails, the feed's
-   own description is used instead.
-4. **Send** — a single email via Gmail. Each entry is a clickable source
-   label followed by the summary. Recipients are BCC'd, so a small
-   subscriber list works out of the box.
+Runs for free on GitHub Actions.
 
 ## Setup
 
@@ -35,7 +30,7 @@ cp .env.example .env   # then fill in your values
 
 | Variable             | Value                                                              |
 | -------------------- | ------------------------------------------------------------------ |
-| `MISTRAL_API_KEY`    | from [console.mistral.ai](https://console.mistral.ai)              |
+| `GROQ_API_KEY`    | from [Groq API Keys](https://console.groq.com/keys)              |
 | `GMAIL_USER`         | Gmail address that sends the email                                 |
 | `GMAIL_APP_PASSWORD` | app password from [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords) — requires 2-step verification, never your real password |
 | `GMAIL_TO`           | recipient address(es), comma-separated                             |
@@ -51,11 +46,22 @@ sent articles are remembered in `seen_titles.txt`.
 
 ## Daily schedule
 
-The workflow in `.github/workflows/daily-news-harvest.yml` runs every day
-at 09:00 UTC (GitHub cron is best-effort, so the actual start can drift).
-Add the same four variables as repository secrets under
-*Settings → Secrets and variables → Actions*, then trigger a first run
-manually from the *Actions* tab to check everything works.
+The workflow starts at 05:19 UTC, with a second trigger at 09:47 UTC.
+GitHub can delay or drop either trigger. Both use the Ljubljana calendar day and
+only one can run at a time for the production branch. Before contacting Gmail,
+the workflow records a delivery attempt. A later run for the same day skips
+before calling Groq. An interrupted or uncertain attempt requires checking
+delivery before any manual recovery.
+
+Merge workflow changes using a merge commit from the repository owner's GitHub
+session. Add the four variables above as repository secrets under
+**Settings → Secrets and variables → Actions**.
+
+For an independent missed-delivery alert, create a daily cron check on
+[Healthchecks.io](https://healthchecks.io/docs/cron/) for `19 5 * * *` UTC with a
+4-hour, 58-minute grace period and an email notification. Save its ping URL as the
+`HARVEST_HEALTHCHECK_URL` Actions secret. The workflow pings only after Gmail
+accepts the digest. A day without eligible stories also produces no ping.
 
 The sent-articles list is carried between runs by the Actions cache.
 
@@ -73,3 +79,15 @@ video, one email every Sunday.
 ## License
 
 [MIT](LICENSE)
+
+## Preview without sending
+
+Select the manual workflow preview input to generate takeaways for review.
+Locally, set `HARVEST_PREVIEW=1`; only `GROQ_API_KEY` is required.
+Preview HTML appears in workflow output.
+
+### SMTP outcomes
+
+Logs report SMTP acceptance counts and distinguish partial refusal, rejection
+and uncertain delivery. Article history is updated after SMTP accepts at least
+one recipient. Exclusion logs identify why individual articles were omitted.
