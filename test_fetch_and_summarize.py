@@ -16,6 +16,7 @@ import fetch_and_summarize as harvest
 
 from fetch_and_summarize import (
     MIN_REQUEST_GAP,
+    is_rate_limited,
     looks_like_feed,
     safe_link,
     unwrap_article_url,
@@ -267,24 +268,83 @@ class LessonTests(unittest.TestCase):
             with patch.object(harvest, "request_rows", side_effect=replies):
                 self.assertEqual(harvest.summarize_all(None, [article], headline_fallback=True), [None])
 
-    def test_rotation_and_request_ceiling(self):
-        articles = [{"source": name, "title": str(i), "description": "This is a verified fact."}
-                    for i, name in enumerate(("A", "A", "A", "B", "B", "C", "C"))]
-        def respond(client, prompt, stories, name, shape):
-            self.assertEqual(list(stories), ["1", "4", "6", "2", "5"])
-            return {k: {"kind": "editorial", "lessons": ["A verified fact."]} for k in stories}
-        with patch.object(harvest, "MAX_REQUESTS_PER_DIGEST", 1), patch.object(
-                harvest, "request_rows", side_effect=respond) as request:
-            with self.assertRaisesRegex(RuntimeError, "request limit"):
-                harvest.summarize_all(None, articles)
-            self.assertEqual(request.call_count, 1)
-
     def test_rejects_malformed_and_truncated_provider_replies(self):
         for payload, reason in [("[]", "stop"), ("{", "stop"), ("{}", "length")]:
             reply = completion(payload)
-            reply["choices"][0]["finish_reason"] = reason
+            reply.choices[0].finish_reason = reason
             with patch.object(harvest, "chat_complete", return_value=reply), self.assertRaises(ValueError):
                 harvest.request_rows(None, "test", {"1": {}}, "check_lessons", {"type": "integer"})
+
+
+class DigestCoverageTests(unittest.TestCase):
+    @staticmethod
+    def articles(counts):
+        names = ("TechCrunch AI", "VentureBeat AI", "The Rundown AI")
+        return [{"source": name, "title": f"{name} result {i}", "editorial": True,
+                 "description": f"{name} published result {i}."}
+                for name, count in zip(names, counts) for i in range(count)]
+
+    def run_batches(self, articles, fail_at=None):
+        calls = []
+
+        def respond(client, prompt, stories, phase, schema):
+            calls.append((phase, list(map(int, stories))))
+            if len(calls) == fail_at:
+                raise RuntimeError("Provider rate-limited")
+            if phase == "write_lessons":
+                return {k: {"kind": "editorial", "lessons": [e["passage"]]} for k, e in stories.items()}
+            return dict.fromkeys(stories, 1)
+
+        log = io.StringIO()
+        with patch.object(harvest, "request_rows", side_effect=respond), contextlib.redirect_stdout(log):
+            summaries = harvest.summarize_all(None, articles, headline_fallback=True)
+        return summaries, calls, log.getvalue()
+
+    def test_december_4_all_17_reach_writer_and_reviewer_once(self):
+        articles = self.articles((4, 3, 10))
+        summaries, calls, log = self.run_batches(articles)
+        batches = [[1, 5, 8, 2, 6, 9], [3, 7, 10, 4, 11, 12], [13, 14, 15, 16, 17]]
+        self.assertEqual(calls, [(phase, ids) for ids in batches for phase in ("write_lessons", "check_lessons")])
+        self.assertEqual(summaries, [a["description"] for a in articles])
+        self.assertIn("6 Groq request(s), 0 excluded, 0 deferred", log)
+
+    def test_over_capacity_defers_without_headlines(self):
+        articles = self.articles((4, 3, 14))
+        summaries, calls, log = self.run_batches(articles)
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(summaries[:18], [a["description"] for a in articles[:18]])
+        self.assertEqual(summaries[18:], [None] * 3)
+        self.assertIn("request budget: [19, 20, 21]", log)
+        self.assertIn("0 excluded, 3 deferred", log)
+
+    def test_later_review_outage_preserves_first_batch_and_defers_last_batch(self):
+        articles = self.articles((4, 3, 10))
+        articles[2]["editorial"] = False
+        summaries, calls, log = self.run_batches(articles, fail_at=4)
+        self.assertEqual(len(calls), 4)
+        for story_id in calls[0][1]:
+            self.assertEqual(summaries[story_id - 1], articles[story_id - 1]["description"])
+        for story_id in calls[2][1]:
+            article = articles[story_id - 1]
+            self.assertEqual(summaries[story_id - 1], harvest.headline(article) if article["editorial"] else None)
+        self.assertEqual(summaries[12:], [None] * 5)
+        self.assertIn("provider failure: [13, 14, 15, 16, 17]", log)
+        self.assertIn("1 excluded, 5 deferred", log)
+
+    def test_reserves_both_calls_before_starting_a_batch(self):
+        articles = self.articles((4, 3, 10))
+        with patch.object(harvest, "MAX_REQUESTS_PER_DIGEST", 3):
+            summaries, calls, log = self.run_batches(articles)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(summaries.count(None), 11)
+        self.assertIn("0 excluded, 11 deferred", log)
+
+    def test_only_the_leading_publisher_label_is_a_link(self):
+        article = {"source": "The Rundown AI", "summary": 'Compare A & B <safely>.',
+                   "url": "https://therundown.ai/p/story?a=1&b=2"}
+        self.assertEqual(harvest.build_html([article]),
+                         '<html><body><p><a href="https://therundown.ai/p/story?a=1&amp;b=2">'
+                         'THE RUNDOWN AI:</a> Compare A &amp; B &lt;safely&gt;.</p></body></html>')
 
 
 # Short excerpts from the two fixed releases. The bad drafts reproduce observed errors.
@@ -464,51 +524,51 @@ class ReleaseReplayTests(unittest.TestCase):
 
 
 class RateLimitTests(unittest.TestCase):
-    def test_groq_request(self):
-        reply = completion("ok")
-        with patch("requests.post", return_value=http_response(200, reply)) as post, patch("time.sleep"):
-            result = harvest.chat_complete("test-only", harvest.HARVEST_MODEL, [])
-        self.assertEqual(result, reply)
-        post.assert_called_once_with(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": "Bearer test-only"},
-            json={"model": harvest.HARVEST_MODEL, "messages": [], "max_completion_tokens": 2048,
-                  "temperature": 0, "reasoning_effort": "low"},
-            timeout=60, allow_redirects=False,
+    def test_client_uses_groq_endpoint_and_key(self):
+        with patch.dict(os.environ, {"GROQ_API_KEY": "test-only"}, clear=True):
+            with patch.object(harvest, "Mistral") as client:
+                harvest.build_client()
+        client.assert_called_once_with(api_key="test-only", server_url="https://api.groq.com/openai")
+
+    def test_mistral_429_body(self):
+        err = Exception(
+            'API error occurred: Status 429. Body: {"type":"rate_limited","code":"1300"}'
         )
+        self.assertTrue(is_rate_limited(err))
 
-    def test_provider_errors_log_only_status_and_stop(self):
-        for status, reason in [(302, "unavailable"), (402, "unavailable"), (429, "rate-limited")]:
-            with self.subTest(status=status):
-                reply = http_response(status, {"message": "private diagnostic"})
-                with patch("requests.post", return_value=reply) as post, patch("time.sleep"):
-                    with contextlib.redirect_stdout(io.StringIO()) as log:
-                        with self.assertRaisesRegex(RuntimeError, reason):
-                            harvest.chat_complete("test-only", harvest.HARVEST_MODEL, [])
-                self.assertIn(f"HTTP {status}", log.getvalue())
-                self.assertNotIn("private diagnostic", log.getvalue())
-                self.assertNotIn("test-only", log.getvalue())
-                post.assert_called_once()
-                reply.json.assert_not_called()
+    def test_provider_error_logs_only_status(self):
+        error = RuntimeError("untrusted response body")
+        error.status_code = 402
+        error.body = '{"code":"2300","message":"private diagnostic"}'
+        client = Mock()
+        client.chat.complete.side_effect = error
+        with patch("time.sleep"), contextlib.redirect_stdout(io.StringIO()) as log:
+            with self.assertRaises(RuntimeError):
+                harvest.chat_complete(client, harvest.HARVEST_MODEL, [])
+        self.assertIn("HTTP 402", log.getvalue())
+        self.assertNotIn("private diagnostic", log.getvalue())
+        self.assertNotIn("untrusted response body", log.getvalue())
 
-    def test_transport_error_is_redacted(self):
-        error = harvest.requests.ConnectionError("private diagnostic")
-        with patch("requests.post", side_effect=error) as post, patch("time.sleep"):
-            with self.assertRaisesRegex(RuntimeError, "^Provider unavailable$"):
-                harvest.chat_complete("test-only", harvest.HARVEST_MODEL, [])
-        post.assert_called_once()
+    def test_zero_request_allowance_stops_after_one_attempt(self):
+        error = RuntimeError("rate limited")
+        error.status_code = 429
+        error.headers = {"x-ratelimit-limit-requests": "0"}
+        client = Mock()
+        client.chat.complete.side_effect = error
+        with patch("time.sleep"), self.assertRaises(RuntimeError):
+            harvest.chat_complete(client, harvest.HARVEST_MODEL, [])
+        client.chat.complete.assert_called_once()
+
+    def test_other_errors_not_rate_limits(self):
+        self.assertFalse(is_rate_limited(Exception("timeout connecting to api")))
 
     def test_gap_clears_one_request_per_second(self):
         self.assertGreaterEqual(MIN_REQUEST_GAP, 2.0)
 
 def completion(text):
-    return {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
-
-
-def http_response(status, data):
-    response = Mock(status_code=status)
-    response.json.return_value = data
-    return response
+    return SimpleNamespace(choices=[
+        SimpleNamespace(message=SimpleNamespace(content=text)),
+    ])
 
 
 class HarvestEntryPointTests(unittest.TestCase):
@@ -535,22 +595,17 @@ class HarvestEntryPointTests(unittest.TestCase):
                 content=rss if url == harvest.FEEDS["TechCrunch AI"]["feed"] else empty_rss,
             )
 
+        provider = Mock()
         generation_replies = Mock(side_effect=replies)
 
-        def respond(url, *, headers, json, timeout, allow_redirects):
-            self.assertEqual(url, harvest.GROQ_CHAT_URL)
-            self.assertEqual(headers["Authorization"], "Bearer test-only")
-            self.assertEqual(json["model"], harvest.HARVEST_MODEL)
-            self.assertEqual(json["response_format"]["type"], "json_schema")
-            schema = json["response_format"]["json_schema"]
-            self.assertIs(schema["strict"], True)
-            self.assertEqual(schema["schema"]["type"], "object")
-            self.assertFalse(allow_redirects)
-            reply = generation_replies()
-            if isinstance(reply, int):
-                return http_response(reply, {"message": "private diagnostic"})
-            return http_response(200, reply)
+        def respond(*, model, messages, max_tokens, response_format, retries, **kwargs):
+            self.assertEqual(model, harvest.HARVEST_MODEL)
+            self.assertIsNone(retries)
+            self.assertTrue(response_format.json_schema.strict)
+            self.assertEqual(response_format.type, "json_schema")
+            return generation_replies()
 
+        provider.chat.complete.side_effect = respond
         original_dir = Path.cwd()
         initial_seen = b"an older article already delivered\n"
         with tempfile.TemporaryDirectory() as directory:
@@ -569,7 +624,7 @@ class HarvestEntryPointTests(unittest.TestCase):
                     }, clear=True))
                     stack.enter_context(patch("dotenv.load_dotenv"))
                     stack.enter_context(patch("requests.get", side_effect=feed_response))
-                    stack.enter_context(patch("requests.post", side_effect=respond))
+                    stack.enter_context(patch("mistralai.client.Mistral", return_value=provider))
                     stack.enter_context(patch("time.sleep"))
                     smtp = stack.enter_context(patch("smtplib.SMTP_SSL"))
                     smtp.return_value.__enter__.return_value.sendmail.return_value = (
@@ -606,7 +661,7 @@ class HarvestEntryPointTests(unittest.TestCase):
                             runpy.run_path(str(script), run_name="__main__")
                         mail = smtp.return_value.__enter__.return_value
                         mail.sendmail.assert_called_once()
-                        if any(isinstance(reply, int) for reply in replies):
+                        if any(isinstance(reply, RuntimeError) for reply in replies):
                             message = mail.sendmail.call_args.args[2]
                             if isinstance(message, bytes):
                                 message = message.decode()
@@ -624,7 +679,7 @@ class HarvestEntryPointTests(unittest.TestCase):
         return generation_replies.call_count
 
     def test_429_stops_after_one_call(self):
-        self.assertEqual(self.run_harvest([429]), 1)
+        self.assertEqual(self.run_harvest([RuntimeError("429")]), 1)
 
     @staticmethod
     def drafts():
@@ -634,7 +689,7 @@ class HarvestEntryPointTests(unittest.TestCase):
         }))
 
     def test_review_outage_uses_headlines(self):
-        self.assertEqual(self.run_harvest([self.drafts(), 503]), 2)
+        self.assertEqual(self.run_harvest([self.drafts(), RuntimeError("unavailable")]), 2)
 
     def test_promotions_and_unclassified_malformed_rows_send_nothing(self):
         reply = completion('{"1":{"kind":"promotion","lessons":[]},"2":{}}')

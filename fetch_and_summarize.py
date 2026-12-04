@@ -19,6 +19,8 @@ from urllib.parse import parse_qs, urlparse
 import feedparser
 import requests
 from dotenv import load_dotenv
+from mistralai.client import Mistral
+from mistralai.client.models import JSONSchema, ResponseFormat
 
 # domains are used to validate article links before they are hidden
 # behind clickable text in the email. A feed may list more than one
@@ -57,10 +59,9 @@ MAX_ENTRY_AGE_DAYS = 3  # ignore entries older than this, see entry_is_fresh
 MAX_TAKEAWAY_WORDS = 16
 MAX_STORY_CHARS = 4000  # cap per-story text sent to the model
 # This model passed the four-story comparison on Groq Free.
-GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 HARVEST_MODEL = "openai/gpt-oss-120b"
 MAX_REQUESTS_PER_DIGEST = 6
-MAX_STORIES_PER_DIGEST = 5
+STORIES_PER_BATCH = 6
 # Space requests to ease bursts against the free token allowance.
 MIN_REQUEST_GAP = 35.0
 HTTP_TIMEOUT = 15
@@ -261,38 +262,42 @@ def fetch_articles():
     return articles
 
 
+def build_client():
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key:
+        sys.exit("GROQ_API_KEY is not set")
+    return Mistral(api_key=api_key, server_url="https://api.groq.com/openai")
+
+
 _last_request_at = 0.0
 
 
-def chat_complete(api_key, model, messages, *, response_format=None):
+def is_rate_limited(exc):
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status == 429
+    text = str(exc).lower()
+    return "429" in text or "rate_limited" in text or "rate limit" in text
+
+
+def chat_complete(client, model, messages, *, response_format=None):
     """Send one request, spacing stories to respect the free allowance."""
     global _last_request_at
     wait = MIN_REQUEST_GAP - (time.monotonic() - _last_request_at)
     if wait > 0:
         time.sleep(wait)
     _last_request_at = time.monotonic()
-    payload = {
-        "model": model,
-        "messages": messages,
-        "max_completion_tokens": 2048,
-        "temperature": 0,
-        "reasoning_effort": "low",
-    }
-    if response_format is not None:
-        payload["response_format"] = response_format
     try:
-        response = requests.post(
-            GROQ_CHAT_URL, headers={"Authorization": f"Bearer {api_key}"},
-            json=payload, timeout=60, allow_redirects=False,
-        )
-    except requests.RequestException:
+        return client.chat.complete(model=model, messages=messages, max_tokens=2048,
+                                    response_format=response_format, temperature=0, reasoning_effort="low",
+                                    retries=None, timeout_ms=60_000)
+    except Exception as exc:
+        status = getattr(exc, "status_code", None)
+        if isinstance(status, int):
+            print(f"[warn] Groq {model} HTTP {status}")
+        if is_rate_limited(exc):
+            raise RuntimeError("Provider rate-limited") from None
         raise RuntimeError("Provider unavailable") from None
-    if response.status_code != 200:
-        print(f"[warn] Groq {model} HTTP {response.status_code}")
-        if response.status_code == 429:
-            raise RuntimeError("Provider rate-limited")
-        raise RuntimeError("Provider unavailable")
-    return response.json()
 
 
 def strip_json_fence(text):
@@ -561,30 +566,20 @@ def schema_object(fields):
             "additionalProperties": False}
 
 
-def request_rows(api_key, prompt, stories, name, row_schema):
+def request_rows(client, prompt, stories, name, row_schema):
     """Bind every reply to the input story IDs. The model never supplies links."""
     # Keep story order identical in the evidence and the constrained decoder's keys.
     stories = dict(sorted(stories.items(), key=lambda item: int(item[0])))
     schema = schema_object(dict.fromkeys(stories, row_schema))
-    response_format = {
-        "type": "json_schema",
-        "json_schema": {"name": name, "strict": True, "schema": schema},
-    }
-    response = chat_complete(api_key, HARVEST_MODEL, [
+    response_format = ResponseFormat(type="json_schema", json_schema=JSONSchema(
+        name=name, strict=True, schema_definition=schema))
+    response = chat_complete(client, HARVEST_MODEL, [
         {"role": "system", "content": prompt},
         {"role": "user", "content": json.dumps(stories, ensure_ascii=False)},
     ], response_format=response_format)
-    choices = response.get("choices") if isinstance(response, dict) else None
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise ValueError(f"{name}: missing choice")
-    choice = choices[0]
-    message = choice.get("message")
-    if choice.get("finish_reason") == "length" or not isinstance(message, dict):
+    if not response.choices or getattr(response.choices[0], "finish_reason", None) == "length":
         raise ValueError(f"{name}: incomplete response")
-    content = message.get("content")
-    if not isinstance(content, str):
-        raise ValueError(f"{name}: missing content")
-    rows = json.loads(strip_json_fence(content))
+    rows = json.loads(strip_json_fence(response.choices[0].message.content))
     if not isinstance(rows, dict):
         raise ValueError(f"{name}: expected decisions by story ID")
     return rows
@@ -756,8 +751,8 @@ def headline(article):
     return "Headline: " + " ".join(words) if words else None
 
 
-def summarize_all(api_key, articles, *, headline_fallback=False):
-    """Rotate publishers, choose evidence locally, then draft and review in two requests."""
+def summarize_all(client, articles, *, headline_fallback=False):
+    """Rotate publishers across batches. Reserve a write and a review call per batch."""
     results = [None] * len(articles)
     groups = collections.defaultdict(list)
     for index, article in enumerate(articles):
@@ -768,19 +763,6 @@ def summarize_all(api_key, articles, *, headline_fallback=False):
             continue
         groups[article["source"]].append(index)
     order = (i for group in itertools.zip_longest(*groups.values()) for i in group if i is not None)
-    writing = {}
-    for index in itertools.islice(order, MAX_STORIES_PER_DIGEST):
-        article = articles[index]
-        if headline_fallback and article.get("editorial"):
-            results[index] = headline(article)
-        passages = source_passages(article["description"][:MAX_STORY_CHARS],
-                                   section_heading=article.get("section_heading", ""))
-        evidence = choose_passage({"title": article["title"], "passages": dict(enumerate(passages, 1))})
-        if evidence:
-            writing[str(index + 1)] = evidence
-    if not writing:
-        return results
-
     used = 0
 
     def ask(prompt, batch, name, shape):
@@ -788,9 +770,9 @@ def summarize_all(api_key, articles, *, headline_fallback=False):
         if used >= MAX_REQUESTS_PER_DIGEST:
             raise RuntimeError("digest request limit reached")
         used += 1
-        return request_rows(api_key, prompt, batch, name, shape)
+        return request_rows(client, prompt, batch, name, shape)
 
-    try:
+    def write_and_review(writing):
         drafts = ask(WRITE_LESSON, writing, "write_lessons", schema_object({
             "kind": {"type": "string", "enum": ["editorial", "promotion", "insufficient_source"]},
             "lessons": {"type": "array", "items": {"type": "string"}},
@@ -842,14 +824,41 @@ def summarize_all(api_key, articles, *, headline_fallback=False):
                         print(f"[info] story {key}: exact publisher measurement from passage {story['number']}")
                     else:
                         print(f"[info] story {key}: no lesson passed review")
-    except RuntimeError as exc:
-        if not headline_fallback or not any(results):
-            raise
-        print(f"[warn] {exc}")
-    except (ValueError, TypeError):
-        print("[warn] incomplete or invalid lesson response")
-    return results
 
+    stop_reason = "request budget"
+    for _ in range(MAX_REQUESTS_PER_DIGEST // 2):
+        batch = list(itertools.islice(order, STORIES_PER_BATCH))
+        if not batch:
+            break
+        writing = {}
+        for index in batch:
+            article = articles[index]
+            if headline_fallback and article.get("editorial"):
+                results[index] = headline(article)
+            passages = source_passages(article["description"][:MAX_STORY_CHARS],
+                                       section_heading=article.get("section_heading", ""))
+            evidence = choose_passage({"title": article["title"], "passages": dict(enumerate(passages, 1))})
+            if evidence:
+                writing[str(index + 1)] = evidence
+        if not writing:
+            continue
+        try:
+            write_and_review(writing)
+        except RuntimeError as exc:
+            if not any(results):
+                raise
+            print(f"[warn] {exc}")
+            stop_reason = "provider failure"
+            break
+        except (ValueError, TypeError):
+            print("[warn] incomplete or invalid lesson response")
+
+    deferred = [i + 1 for i in order]
+    if deferred:
+        print(f"[info] deferred {len(deferred)} story ID(s) due to {stop_reason}: {deferred}")
+    excluded = results.count(None) - len(deferred)
+    print(f"[info] selection: {used} Groq request(s), {excluded} excluded, {len(deferred)} deferred")
+    return results
 
 
 SIG_DESC_CHARS = 200  # description prefix that feeds a story signature
@@ -967,7 +976,7 @@ def build_html(items):
         label = html.escape(a["source"].upper()) + ":"
         summary = html.escape(a["summary"])
         href = html.escape(a["url"], quote=True)
-        parts.append(f'<p>{label} <a href="{href}">{summary}</a></p>')
+        parts.append(f'<p><a href="{href}">{label}</a> {summary}</p>')
     return "<html><body>" + "\n".join(parts) + "</body></html>"
 
 
@@ -1058,12 +1067,12 @@ if __name__ == "__main__":
     for index, article in enumerate(fresh, 1):
         source = {"title": article["title"], "url": article["url"]}
         print(f"[info] validation item {index}: {json.dumps(source, ensure_ascii=True)}")
-    summaries = summarize_all(os.environ["GROQ_API_KEY"], fresh, headline_fallback=True)
+    client = build_client()
+    summaries = summarize_all(client, fresh, headline_fallback=True)
     eligible = []
     for article, summary in zip(fresh, summaries):
         if summary is not None:
             eligible.append({**article, "summary": summary})
-    print(f"[info] excluded {len(fresh) - len(eligible)} unsuitable item(s)")
     if not eligible:
         print("no_eligible_content: no email sent")
         sys.exit()
