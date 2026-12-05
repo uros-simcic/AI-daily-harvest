@@ -5,16 +5,19 @@
 AI news from TechCrunch, VentureBeat and The Rundown, delivered as short,
 practical lessons in one daily email.
 
-The app rotates between publishers to select up to five stories. The app selects
-one publisher passage per story before calling Groq. Groq writes short
-alternatives from the selected passages in one batched request and reviews
-the locally validated wording in a second request using `openai/gpt-oss-120b`. The app caps the digest at six requests and stops
-on provider errors. When the reviewer accepts no paraphrase, a directly
-quoted measurement can pass a separate local check of the named subject,
-metric, value, units and surrounding qualifiers. Logs identify this path.
-Every linked lesson is at most 16 words. Confirmed editorial
-stories can use a labeled original title of up to 16 words. The log counts
-lessons, headline fallbacks and omitted stories separately.
+The app rotates between publishers in batches of up to six stories. It chooses
+one publisher passage per story. Groq writes lessons from those passages and
+reviews the locally checked drafts using `openai/gpt-oss-120b`. Up to three
+batches cover 18 candidates within six requests. A provider error stops further
+batches. Deferred stories remain eligible on a later run while still in the feeds.
+When the reviewer accepts no paraphrase, a directly quoted measurement can pass
+a separate local check of the named subject, metric, value, units and surrounding
+qualifiers. Logs identify this path.
+
+The leading publisher label links to the article. Each lesson is at most 16 words.
+Confirmed editorial stories can use a labeled original title of up to 16 words.
+The log counts lessons and headline fallbacks. Selection logs distinguish
+excluded and deferred stories.
 
 Runs for free on GitHub Actions.
 
