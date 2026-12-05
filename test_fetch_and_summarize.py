@@ -395,6 +395,123 @@ ORIGINAL = [
 ]
 
 
+# Recorded failures from the December 4 live run. Answers are test oracles only.
+DEC4_EDITORIAL = [
+    ("Ad tools for outside businesses",
+     "Although the initial offering is limited to customers who have built their websites and web apps on "
+     "Emergent, the startup plans to make its advertising tools available to businesses outside its platform.",
+     "Emergent customers keep using advertising tools on Emergent; other businesses will get access later.",
+     "Emergent plans to offer its advertising tools to businesses outside its platform."),
+    ("The most important indicator in AI hasn’t turned red yet",
+     "Investors looking for early warning are paying particular attention to GPU rental prices, "
+     "watching for early signs of a market correction.",
+     "Nvidia scandals have rattled AI economics, raising fears of a GPU bubble burst.",
+     "Investors track GPU rental prices for early signs of a market correction."),
+    ("The AI encryption ‘bombshell’ lands as theory (for now)",
+     "Anthropic published four papers on findings from an internal Claude model, including a weak spot in "
+     "the new encryption built to survive future quantum computers, though the company says it poses no "
+     "threat to anything in use today.",
+     "Anthropic’s papers reveal a weak spot in new quantum-resistant encryption.",
+     "Anthropic says the encryption weakness poses no threat to systems in use today."),
+]
+
+
+class DecemberEditorialTests(unittest.TestCase):
+    def test_publisher_passage_to_rendered_lesson(self):
+        articles = [{"title": title, "description": passage, "source": "News", "editorial": True,
+                     "url": f"https://example.org/{i}"} for i, (title, passage, *_) in enumerate(DEC4_EDITORIAL)]
+        articles[1]["description"] = ("The AI industry has been reeling in the wake of Nvidia’s scandals, "
+                                      "raising concerns about a bubble-popping moment for the economics of GPUs. "
+                                      + articles[1]["description"])
+
+        def respond(key, prompt, stories, phase, schema):
+            self.assertEqual(list(stories), ["1", "2", "3"])
+            replies = {}
+            for story_id, evidence in stories.items():
+                _, passage, bad, good = DEC4_EDITORIAL[int(story_id) - 1]
+                self.assertEqual(evidence["passage"], passage)
+                if phase == "write_lessons":
+                    replies[story_id] = {"kind": "editorial", "lessons": [bad, good]}
+                else:
+                    self.assertEqual(evidence["candidates"], [good])
+                    replies[story_id] = 1
+            return replies
+
+        with patch.object(harvest, "request_rows", side_effect=respond) as request:
+            actual = harvest.summarize_all(None, articles, headline_fallback=True)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(actual, [case[3] for case in DEC4_EDITORIAL])
+        for a, lesson in zip(articles, actual):
+            self.assertIn(f'<a href="{a["url"]}">NEWS:</a> {lesson}', harvest.build_html([a | {"summary": lesson}]))
+
+    def test_measured_benchmark_result_beats_a_general_intro(self):
+        story = {"title": "Our debugging benchmark", "passages": {
+            1: "Our debugging benchmark produced surprising results.",
+            2: "Studio led the field with 10 passes out of 15 debugging trials."}}
+        self.assertEqual(harvest.choose_passage(story)["passage"], story["passages"][2])
+
+    def test_tutorial_intro_includes_the_task_before_the_steps(self):
+        lead = ("In this guide, you’ll build a hiring kit. Ask AI to turn the job requirements "
+                "into a scorecard. After the interview, AI checks your notes against it.")
+        passages = harvest.source_passages(lead + "\nStep-by-step: Enter your notes.", section_heading="AI TRAINING")
+        self.assertEqual(passages, [lead])
+
+    def test_positive_review_still_preserves_deadlines_and_tutorial_roles(self):
+        cases = [
+            ("Muse Charm orders", "Meta just opened orders for its $299 Muse Charm, a handheld gadget, "
+             "with Muse itself acting as the only checkout until the device reaches Meta stores Thursday.",
+             "Meta opened orders for the $299 Muse Charm, purchasable only through the Muse checkout.",
+             "Only Muse takes $299 Muse Charm orders until the device reaches Meta stores Thursday."),
+            ("Next model delayed", "Dario Amodei proposed five rules while also revealing that Anthropic "
+             "has delayed pretraining of its next model until at least January.",
+             "CEO Dario Amodei announced a January-later model delay and five rules for frontier AI legislation.",
+             "Anthropic has delayed pretraining of its next model until at least January."),
+            ("How to build a hiring kit", "In this guide, you’ll build a hiring kit. "
+             "After each interview, the AI checks your notes against the scorecard.",
+             "Ask the hiring-kit AI to generate scorecards, job posts, and interview questions.",
+             "After each interview, the AI checks your notes against the scorecard."),
+            ("ChatGPT’s updated voices", "In this guide, you’ll try ChatGPT’s new voices, hear two voices "
+             "read the same short passage, and check whether a spoken correction reaches the final answer.",
+             "Ask ChatGPT to try its new voices, compare readings, and test spoken corrections.",
+             "Try ChatGPT’s new voices and check whether a spoken correction reaches the final answer."),
+        ]
+        for title, passage, draft, expected in cases:
+            with self.subTest(title=title):
+                evidence = {"title": title, "passage": passage}
+                self.assertEqual(harvest.reviewed_wording(draft, evidence), expected)
+                self.assertLessEqual(len(expected.split()), 16)
+
+    def test_repair_does_not_remove_conditions_or_create_a_publisher_claim(self):
+        evidence = {"title": "New product orders",
+                    "passage": "The only checkout until Thursday is available only in the pilot region."}
+        self.assertIsNone(harvest.reviewed_wording("Customers can order only from the company.", evidence))
+        evidence = {"title": "Speech guide", "passage": "In this guide, you’ll try voice input if available."}
+        self.assertIsNone(harvest.reviewed_wording("Ask the assistant to try voice input.", evidence))
+        ordinary = "Ask the assistant to play the sample."
+        evidence["passage"] = "Open the tutorial and ask the assistant to play the sample."
+        self.assertEqual(harvest.reviewed_wording(ordinary, evidence), ordinary)
+
+    def test_existing_access_and_planned_expansion_are_distinct(self):
+        evidence = {"passage": DEC4_EDITORIAL[0][1], "title": DEC4_EDITORIAL[0][0]}
+        for bad in ("Emergent will open its advertising service to outside businesses.",
+                    "Emergent plans to expand advertising but guarantees outside businesses access.",
+                    "Emergent currently offers advertising tools to outside businesses.",
+                    "Emergent customers still have access to the advertising tools."):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                harvest.checked_draft(bad, evidence)
+        current = "Emergent’s advertising tools are initially limited to businesses using its platform."
+        self.assertEqual(harvest.checked_draft(current, evidence), current)
+
+    def test_risk_qualification_needs_attribution_and_current_scope(self):
+        evidence = {"passage": DEC4_EDITORIAL[2][1], "title": DEC4_EDITORIAL[2][0]}
+        for bad in ("Anthropic found an encryption weakness that poses no threat to anyone.",
+                    "Researchers say the encryption weakness poses no risk to deployed systems.",
+                    "The encryption weakness poses no threat to systems in use today.",
+                    "Anthropic says quantum encryption threatens systems in use today."):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                harvest.checked_draft(bad, evidence)
+
+
 class ReleaseReplayTests(unittest.TestCase):
     def replay(self, cases, articles=None):
         if articles is None:
