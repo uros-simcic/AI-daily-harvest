@@ -22,6 +22,10 @@ from fetch_and_summarize import (
 )
 
 
+def accept_first(stories):
+    return {key: {"decision": "first", "evidence": story["passage"]} for key, story in stories.items()}
+
+
 class SafeLinkTests(unittest.TestCase):
     def test_techcrunch_https(self):
         self.assertTrue(safe_link(
@@ -263,7 +267,7 @@ class LessonTests(unittest.TestCase):
         article = {"source": "Example", "title": "Product story", "editorial": True,
                    "description": "Read the free analytics benchmark."}
         for replies in ([{"1": {"kind": "promotion", "lessons": []}}],
-                        [{"1": {"kind": "editorial", "lessons": ["Free analytics benchmark."]}}, {"1": -1}]):
+                        [{"1": {"kind": "editorial", "lessons": ["Free analytics benchmark."]}}, {"1": {"decision": "promotion", "evidence": ""}}]):
             with patch.object(harvest, "request_rows", side_effect=replies):
                 self.assertEqual(harvest.summarize_all(None, [article], headline_fallback=True), [None])
 
@@ -292,7 +296,7 @@ class DigestCoverageTests(unittest.TestCase):
                 raise RuntimeError("Provider rate-limited")
             if phase == "write_lessons":
                 return {k: {"kind": "editorial", "lessons": [e["passage"]]} for k, e in stories.items()}
-            return dict.fromkeys(stories, 1)
+            return accept_first(stories)
 
         log = io.StringIO()
         with patch.object(harvest, "request_rows", side_effect=respond), contextlib.redirect_stdout(log):
@@ -416,6 +420,147 @@ DEC4_EDITORIAL = [
 ]
 
 
+class EvidenceReviewTests(unittest.TestCase):
+    def test_december_5_reviewed_drafts_render_one_lesson_per_publisher(self):
+        # The branch preview approved the revenue and charting inaccuracies below.
+        cases = [
+            ("TechCrunch AI", "OpenAI revenue", "OpenAI had reached about $50 billion in annualized revenue "
+             "by the end of November, sources tell the Wall Street Journal.",
+             "OpenAI’s annual revenue reached roughly $50 billion by November’s end.",
+             "Wall Street Journal sources reported OpenAI reached about $50 billion in annualized revenue by November’s end."),
+            ("VentureBeat AI", "Debugging benchmark", "Google’s Gemini 4 Neon led the field with 10 passes "
+             "out of 15 trials in real-world debugging.",
+             "Google’s Gemini 4 Neon passed 10 of 15 real-world debugging trials, leading the test.",
+             "Google’s Gemini 4 Neon passed 10 of 15 real-world debugging trials, leading the test."),
+            ("The Rundown AI", "Turn survey comments into a chart", "In this guide, you’ll turn written "
+             "survey answers into a chart. AI suggests themes and tags every answer, your spreadsheet "
+             "counts the tags and draws the chart, and AI writes the summary.",
+             "Use the AI tool to turn survey answers into a bar chart and summary.",
+             "AI tags survey answers, and your spreadsheet counts the tags and draws the chart."),
+        ]
+        articles = [{"source": name, "title": title, "description": text + "\nStep-by-step: Enter data."
+                     if name == "The Rundown AI" else text, "section_heading": "AI TRAINING"
+                     if name == "The Rundown AI" else "", "editorial": True, "url": f"https://example.org/{i}"}
+                    for i, (name, title, text, *_) in enumerate(cases, 1)]
+        def reply(key, prompt, stories, phase, schema):
+            if phase == "write_lessons":
+                return {k: {"kind": "editorial", "lessons": [cases[int(k)-1][3]]} for k in stories}
+            return accept_first(stories)
+        with patch.object(harvest, "request_rows", side_effect=reply) as calls:
+            results = harvest.summarize_all(None, articles, headline_fallback=True)
+        self.assertEqual(calls.call_count, 2)
+        self.assertEqual(results, [case[-1] for case in cases])
+        for story, result in zip(articles, results):
+            self.assertLessEqual(len(result.split()), 16)
+            self.assertIn(f'<a href="{story["url"]}">{story["source"].upper()}:</a>',
+                          harvest.build_html([dict(story, summary=result)]))
+
+    def test_selects_reported_investment_over_headline_overlap(self):
+        story = {"title": "Chip demand and Arizona factories", "passages": {
+            1: "Everyone wants more chips for Arizona factories.",
+            2: "The company said Friday it will invest another $100 billion in its Arizona campus."}}
+        self.assertEqual(harvest.choose_passage(story)["number"], 2)
+
+    def test_review_repairs_rejected_drafts_from_the_actual_source(self):
+        repair = "Compare supplier quotes in your spreadsheet."
+        article = {"title": "Budget spreadsheet tutorial", "section_heading": "AI TRAINING", "source": "News",
+                   "description": ("In this guide, you will check prices for each line in a proposed budget. "
+                                   + repair + "\nStep-by-step: Enter the quotes.")}
+        def review(key, prompt, stories, phase, schema):
+            if phase == "write_lessons":
+                return {"1": {"kind": "editorial", "lessons": ["word " * 22]}}
+            self.assertEqual(stories["1"]["candidates"], [])
+            return {"1": {"decision": "source_sentence", "evidence": repair}}
+        with patch.object(harvest, "request_rows", side_effect=review) as calls:
+            self.assertEqual(harvest.summarize_all(None, [article]), [repair])
+        self.assertEqual(calls.call_count, 2)
+
+    def test_repair_cannot_clip_a_condition_or_invent_a_sentence(self):
+        text = "Atlas passed the debugging trials only when the network was available."
+        story = {"title": "Atlas benchmark", "passage": text, "candidates": []}
+        for quote in ("Atlas passed the debugging trials", "Atlas always passes.", "the debugging trials"):
+            with self.subTest(quote=quote), self.assertRaises(ValueError):
+                harvest.review_lesson({"decision": "source_sentence", "evidence": quote}, story)
+
+    def test_review_cannot_cite_other_figures_or_an_absent_candidate(self):
+        story = {"title": "Results", "passage": "Atlas passed 10 trials. Vega passed 2 trials.",
+                 "candidates": ["Atlas passed 10 trials."]}
+        for decision, proof in (("first", "Vega passed 2 trials."), ("second", story["passage"]),
+                                ("first", "This evidence was invented.")):
+            with self.subTest(decision=decision, proof=proof), self.assertRaises(ValueError):
+                harvest.review_lesson({"decision": decision, "evidence": proof}, story)
+
+    def test_partial_rollout_and_future_device_availability_are_distinct(self):
+        story = {"title": "Google releases voice models", "passage":
+                 "Both models are rolling out across Google’s apps and coming to its smart glasses on Dec. 10."}
+        with self.assertRaisesRegex(ValueError, "rollout"):
+            harvest.checked_draft("Both models are now in apps and smart glasses Dec. 10.", story)
+        harvest.checked_draft("Google’s voice models are rolling out across its apps.", story)
+
+    def test_review_preserves_sourced_annualized_revenue_and_estimate(self):
+        passage = ("Atlas had reached about $60 million in annualized revenue by the end of May, "
+                   "sources told the City Journal.")
+        wrong = "Atlas earned about $60 million by May’s end."
+        story = {"title": "Atlas finances", "passage": passage, "candidates": [wrong]}
+        row = {"decision": "first", "evidence": "about $60 million in annualized revenue"}
+        self.assertEqual(harvest.review_lesson(row, story),
+                         "City Journal sources reported Atlas reached about $60 million "
+                         "in annualized revenue by May’s end.")
+        with self.assertRaisesRegex(ValueError, "approximation"):
+            harvest.checked_draft("Atlas reached $60 million in annualized revenue.", story)
+
+    def test_tutorial_keeps_the_spreadsheet_and_ai_tasks_separate(self):
+        passage = ("In this guide, you’ll turn written survey answers into a chart. "
+                   "AI suggests themes and tags every answer, your spreadsheet counts the tags "
+                   "and draws the chart, and AI writes the summary.")
+        story = {"title": "Chart survey comments", "passage": passage,
+                 "candidates": ["Use AI to chart and summarize survey answers."]}
+        row = {"decision": "first", "evidence": "turn written survey answers into a chart"}
+        self.assertEqual(harvest.review_lesson(row, story),
+                         "AI tags survey answers, and your spreadsheet counts the tags and draws the chart.")
+
+    def test_reviewer_cannot_merge_rollout_dates_even_with_a_passing_draft(self):
+        passage = ("Atlas released Voice Pro and Voice Translate, new models, with both rolling out "
+                   "across Atlas apps and coming to its glasses on Dec. 10.")
+        story = {"title": "Atlas voice release", "passage": passage, "candidates":
+                 ["Voice Pro and Voice Translate roll out on apps and glasses on Dec. 10."]}
+        row = {"decision": "first", "evidence": "rolling out across Atlas apps and coming to its glasses on Dec. 10."}
+        self.assertEqual(harvest.review_lesson(row, story), "Voice Pro and Voice Translate are rolling out across Atlas apps.")
+
+    def test_backup_blurb_cannot_supply_a_benchmark_score_seen_only_in_full_article(self):
+        story = {"title": "Gemini leads our debugging benchmark", "passage":
+                 "Gemini 4 Neon shows genuine tenacity on multi-bug debugging—if you can tame its cache miss rate."}
+        with self.assertRaisesRegex(ValueError, "unsupported identifier"):
+            harvest.checked_draft("Gemini 4 Neon passed 10 of 15 debugging trials.", story)
+        harvest.checked_draft("Gemini 4 Neon handles multi-bug debugging if teams manage its cache miss rate.", story)
+
+    def test_evaluator_scope_remains_attributed_to_the_named_assessment(self):
+        passage = ("Alex Meinke, the head of research at Apollo Research, said on social media that "
+                   "“OpenAI has interpreted the full scope of our assessment to be one part of one model’s training.”")
+        story = {"title": "Independent assessment", "passage": passage, "candidates":
+                 ["OpenAI limited outside evaluators to one model’s training."]}
+        row = {"decision": "first", "evidence": "full scope of our assessment to be one part of one model’s training"}
+        self.assertEqual(harvest.review_lesson(row, story),
+                         "Alex Meinke says OpenAI defined Apollo Research’s assessment as one part of one model’s training.")
+
+    def test_benchmark_result_beats_a_reference_to_another_model_launch(self):
+        story = {"title": "Nine models tested", "passages": {
+            1: "Yet in our evaluation, including a newly launched open-weight model, surprising results emerged.",
+            2: "Atlas led the field with 10 passes out of 15 debugging trials."}}
+        self.assertEqual(harvest.choose_passage(story)["number"], 2)
+
+    def test_malformed_rejection_cannot_unlock_a_quote(self):
+        story = {"title": "Acme Studio speeds up speech", "candidates": [],
+                 "passage": "Acme Studio cuts median audio latency to 1.4 seconds—two times faster than its predecessor."}
+        with self.assertRaisesRegex(ValueError, "invalid review rejection"):
+            harvest.review_lesson({"decision": "unsupported_claim"}, story)
+
+    def test_model_identifier_uses_equivalent_hyphens(self):
+        article = {"title": "", "description": "Alibaba released Qwen4-35B-A3B."}
+        self.assertFalse(harvest.has_unsupported_identifiers("Alibaba released Qwen4‑35B‑A3B.", article))
+        self.assertTrue(harvest.has_unsupported_identifiers("Alibaba released Qwen4‑36B‑A3B.", article))
+
+
 class DecemberEditorialTests(unittest.TestCase):
     def test_publisher_passage_to_rendered_lesson(self):
         articles = [{"title": title, "description": passage, "source": "News", "editorial": True,
@@ -434,7 +579,7 @@ class DecemberEditorialTests(unittest.TestCase):
                     replies[story_id] = {"kind": "editorial", "lessons": [bad, good]}
                 else:
                     self.assertEqual(evidence["candidates"], [good])
-                    replies[story_id] = 1
+                    replies[story_id] = {"decision": "first", "evidence": passage}
             return replies
 
         with patch.object(harvest, "request_rows", side_effect=respond) as request:
@@ -529,7 +674,7 @@ class ReleaseReplayTests(unittest.TestCase):
                         for k in stories}
             for key, evidence in stories.items():
                 self.assertEqual(evidence["candidates"], [cases[int(key) - 1][5]])
-            return {k: 1 for k in stories}
+            return accept_first(stories)
 
         with patch.object(harvest, "request_rows", side_effect=response) as request:
             actual = harvest.summarize_all(None, articles, headline_fallback=True)
@@ -598,7 +743,7 @@ class ReleaseReplayTests(unittest.TestCase):
         passage = "Acme Studio cuts median audio latency to 1.4 seconds—two times faster than its predecessor."
         article = {"title": "Acme Studio speeds up speech", "description": passage, "source": "Example"}
         rows = {"1": {"kind": "editorial", "lessons": [passage.split("—")[0] + "."]}}
-        for verdict in ({"1": -1}, {}, {"1": False}):
+        for verdict in ({"1": {"decision": "promotion", "evidence": ""}}, {}, {"1": False}):
             with patch.object(harvest, "request_rows", side_effect=[rows, verdict]):
                 self.assertEqual(harvest.summarize_all(None, [article]), [None])
 
@@ -819,7 +964,10 @@ class HarvestEntryPointTests(unittest.TestCase):
     def test_delivery_and_preview(self):
         for options in ({}, {"partial": True}, {"preview": True}, {"prepared": True}):
             with self.subTest(options=options):
-                replies = [self.drafts(), completion('{"1":1,"2":1}')]
+                replies = [self.drafts(), completion(json.dumps({
+                    "1": {"decision": "first", "evidence": "A supported source about inference memory."},
+                    "2": {"decision": "first", "evidence": "A different source about robot actuators."},
+                }))]
                 self.assertEqual(self.run_harvest(replies, **options), 2)
 
 
