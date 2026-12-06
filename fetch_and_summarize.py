@@ -8,6 +8,7 @@ import json
 import os
 import re
 import smtplib
+import ssl
 import sys
 import time
 from datetime import date
@@ -63,6 +64,7 @@ STORIES_PER_BATCH = 6
 # Space requests to ease bursts against the free token allowance.
 MIN_REQUEST_GAP = 35.0
 HTTP_TIMEOUT = 15
+FEED_MAX_BYTES = 4 * 1024 * 1024
 # some news sites 403 requests without a browser-like user agent
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -82,9 +84,15 @@ def safe_link(url, domains):
     and points at one of the source's own domains (or a subdomain).
     Keeps a compromised feed from smuggling foreign urls behind a
     trusted name."""
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or not host:
+    # Reject ambiguous authorities before browsers and HTTP clients can disagree.
+    if not isinstance(url, str) or re.search(r"[\\\x00-\x20\x7f]", url):
+        return False
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or not re.fullmatch(r"[A-Za-z0-9.-]+(?::443)?", parsed.netloc):
         return False
     if isinstance(domains, str):
         domains = [domains]
@@ -102,7 +110,10 @@ def unwrap_article_url(url):
     Feedparser already unescapes XML entities, but we unescape again
     so a raw XML snippet still works."""
     url = html.unescape(url).strip()
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return ""
     host = (parsed.hostname or "").lower()
     if host in ("www.bing.com", "bing.com"):
         target = parse_qs(parsed.query).get("url", [None])[0]
@@ -122,6 +133,13 @@ def looks_like_feed(content, content_type=""):
     return head.startswith((b"<?xml", b"<rss", b"<feed"))
 
 
+def reject_redirect(response, **kwargs):
+    # Even with redirects disabled, Requests may read the body to prepare response.next.
+    if response.is_redirect:
+        response.close()
+        raise requests.RequestException("unexpected redirect")
+
+
 def download_feed(urls, source):
     """Try each feed url until one returns parseable RSS/Atom.
 
@@ -132,21 +150,26 @@ def download_feed(urls, source):
         urls = [urls]
     for i, url in enumerate(urls):
         try:
-            resp = requests.get(
-                url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT}
-            )
-        except requests.RequestException as e:
-            print(f"[warn] {source}: fetch failed: {e}")
-            continue
-        if resp.status_code >= 400:
-            print(f"[warn] {source}: fetch failed: {resp.status_code} {url}")
-            continue
-        if not looks_like_feed(resp.content, resp.headers.get("content-type", "")):
-            print(f"[warn] {source}: response was not a feed, skipping {url}")
+            with requests.get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT},
+                              stream=True, allow_redirects=False,
+                              hooks={"response": reject_redirect}) as resp:
+                if resp.status_code != 200:
+                    print(f"[warn] {source}: fetch failed: {resp.status_code}")
+                    continue
+                body = bytearray()
+                for chunk in resp.iter_content(65536):
+                    if len(body) + len(chunk) > FEED_MAX_BYTES:
+                        raise ValueError("feed too large")
+                    body.extend(chunk)
+                if not looks_like_feed(body, resp.headers.get("content-type", "")):
+                    print(f"[warn] {source}: response was not a feed")
+                    continue
+        except (requests.RequestException, ValueError):
+            print(f"[warn] {source}: failed or oversized feed")
             continue
         if i:
             print(f"[info] {source}: using fallback feed {url}")
-        return resp.content
+        return bytes(body)
     return None
 
 
@@ -220,7 +243,11 @@ def fetch_articles():
         if raw is None:
             print(f"[warn] {source}: every listed feed failed, skipping")
             continue
-        feed = feedparser.parse(raw)
+        try:
+            feed = feedparser.parse(raw)
+        except ValueError:
+            print(f"[warn] {source}: invalid feed data")
+            continue
         if feed.bozo and not feed.entries:
             print(f"[warn] {source}: feed did not parse, skipping")
             continue
@@ -362,7 +389,7 @@ def enrich_sources(articles):
             try:
                 with requests.get(article["url"], timeout=HTTP_TIMEOUT,
                         headers={"User-Agent": USER_AGENT}, stream=True,
-                        allow_redirects=False) as response:
+                        allow_redirects=False, hooks={"response": reject_redirect}) as response:
                     if response.status_code == 200 and "text/html" in response.headers.get("content-type", "").lower():
                         body = bytearray()
                         for chunk in response.iter_content(65536):
@@ -1264,7 +1291,8 @@ def send_email(html_body):
     send_started = False
     outcome = None
     try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30,
+                               context=ssl.create_default_context()) as server:
             server.login(user, os.environ["GMAIL_APP_PASSWORD"])
             send_started = True
             refused = server.sendmail(user, recipients, msg.as_string())
@@ -1303,7 +1331,7 @@ if __name__ == "__main__":
     sending = os.environ.get("HARVEST_SEND_PREPARED") == "1"
     if sending and (preview or delivery_file is None):
         sys.exit("prepared delivery requires a file and sending mode")
-    required = ("GROQ_API_KEY",) if preview else REQUIRED_ENV
+    required = ("GROQ_API_KEY",) if preview or delivery_file else REQUIRED_ENV
     if sending:
         required = MAIL_ENV
     missing = [v for v in required if not os.environ.get(v)]
