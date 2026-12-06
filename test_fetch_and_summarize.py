@@ -439,6 +439,16 @@ DEC4_EDITORIAL = [
 
 
 class EvidenceReviewTests(unittest.TestCase):
+    def test_source_reference_is_bound_to_story_and_passage(self):
+        sentence = "Nvidia missed the filing deadline for its quarterly report."
+        story = {"source_id": "S2:P1", "title": "Nvidia", "passage": sentence, "candidates": [sentence]}
+        row = {"decision": "first", "evidence": "S2:P1"}
+        self.assertEqual(harvest.review_lesson(row, story), sentence)
+        for change in ({"evidence": "S1:P1"}, {"evidence": "S2:P2"}, {"decision": "source_sentence"}):
+            with self.assertRaises(ValueError):
+                harvest.review_lesson({**row, **change}, story)
+
+
     def test_december_5_reviewed_drafts_render_one_lesson_per_publisher(self):
         # The branch preview approved the revenue and charting inaccuracies below.
         cases = [
