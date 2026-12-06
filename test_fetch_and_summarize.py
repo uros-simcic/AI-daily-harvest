@@ -439,6 +439,13 @@ DEC4_EDITORIAL = [
 
 
 class EvidenceReviewTests(unittest.TestCase):
+    def test_future_license_is_not_current_access(self):
+        story = {"title": "MiniMax M4", "passage": "MiniMax unveiled M4 with a promise to make it available under an open weights license."}
+        with self.assertRaisesRegex(ValueError, "promised open weights"):
+            harvest.checked_draft("MiniMax unveiled M4 with an open‑weights license.", story)
+        valid = "MiniMax unveiled M4 and promised open weights."
+        self.assertEqual(harvest.checked_draft(valid, story), valid)
+
     def test_source_reference_is_bound_to_story_and_passage(self):
         sentence = "Nvidia missed the filing deadline for its quarterly report."
         story = {"source_id": "S2:P1", "title": "Nvidia", "passage": sentence, "candidates": [sentence]}

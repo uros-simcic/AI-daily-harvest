@@ -716,6 +716,10 @@ def checked_draft(text, evidence):
     text = include_former_name(text, evidence)
     lesson, _ = validate_lesson({"passage": 1, "takeaway": text}, [evidence["passage"]])
     passage = evidence["passage"]
+    if (re.search(r"\b(?:promise|plan|pledge)\w* to .{0,160}open[- ]weights?\b", normalized(passage))
+            and re.search(r"\bopen[- ]weights?\b", normalized(lesson))
+            and not re.search(r"\b(?:promis\w+|plan\w*|pledg\w+|pending|future|to come|will)\b", normalized(lesson))):
+        raise ValueError("promised open weights are not current availability")
     for value in re.findall(r"\b(?:about|roughly|approximately|around) ([$€£][\d,.]+)", passage, re.I):
         if re.search(re.escape(value) + r"(?![\d.])", lesson) and not re.search(r"(?:about|roughly|approximately|around|~|≈)\s*"
                                              + re.escape(value), lesson, re.I):
