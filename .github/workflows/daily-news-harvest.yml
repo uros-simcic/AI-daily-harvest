@@ -54,10 +54,12 @@ jobs:
             echo "proceed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.gate.outputs.proceed == 'true'
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         if: steps.gate.outputs.proceed == 'true'
         with:
           python-version: "3.12"
@@ -65,7 +67,7 @@ jobs:
 
       - name: restore list of already sent articles
         if: steps.gate.outputs.proceed == 'true'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: seen_titles.txt
           # unique key per run + prefix restore: the newest list is
@@ -82,9 +84,6 @@ jobs:
         env:
           HARVEST_DELIVERY_FILE: ${{ runner.temp }}/harvest-delivery.json
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          GMAIL_USER: ${{ secrets.GMAIL_USER }}
-          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-          GMAIL_TO: ${{ secrets.GMAIL_TO }}
         shell: bash
         run: |
           python fetch_and_summarize.py
@@ -94,8 +93,8 @@ jobs:
           fi
 
       - name: record delivery attempt before contacting Gmail
-        if: steps.prepare.outputs.ready == 'true'
-        uses: actions/upload-artifact@v7
+        if: env.HARVEST_PREVIEW == '0' && steps.prepare.outputs.ready == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: harvest-delivery-${{ steps.gate.outputs.day }}
           path: ${{ runner.temp }}/harvest-delivery-attempt.txt
@@ -104,7 +103,7 @@ jobs:
 
       - name: send the prepared digest
         id: delivery
-        if: steps.prepare.outputs.ready == 'true'
+        if: env.HARVEST_PREVIEW == '0' && steps.prepare.outputs.ready == 'true'
         env:
           HARVEST_SEND_PREPARED: "1"
           HARVEST_DELIVERY_FILE: ${{ runner.temp }}/harvest-delivery.json
@@ -115,7 +114,7 @@ jobs:
 
       - name: save the sent-story history
         if: steps.delivery.outcome == 'success'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: seen_titles.txt
           key: seen-titles-${{ github.run_id }}
