@@ -360,6 +360,16 @@ class DigestCoverageTests(unittest.TestCase):
         self.assertEqual(summaries.count(None), 11)
         self.assertIn("0 excluded, 11 deferred", log)
 
+    def test_display_groups_are_stable_and_escaped(self):
+        names = ["VentureBeat AI", "TechCrunch AI", "The Rundown AI", "The Rundown AI"]
+        items = [dict(source=n, summary=f"Item {i} <script>", url="https://example.org/") for i, n in enumerate(names)]
+        body = harvest.build_html(items)
+        self.assertEqual(body.count("<br>"), 2)
+        self.assertEqual([body.index(f"Item {i}") for i in (2, 3, 1, 0)],
+                         sorted(body.index(f"Item {i}") for i in range(4)))
+        self.assertNotIn("<script>", body)
+        self.assertEqual([a["source"] for a in items], names)
+
     def test_only_the_leading_publisher_label_is_a_link(self):
         article = {"source": "The Rundown AI", "summary": 'Compare A & B <safely>.',
                    "url": "https://therundown.ai/p/story?a=1&b=2"}
@@ -439,6 +449,26 @@ DEC4_EDITORIAL = [
 
 
 class EvidenceReviewTests(unittest.TestCase):
+    def test_portable_preferences_need_the_reuse_step(self):
+        prompt = ("Open the AI you use most and paste this in: write an About Me document. "
+                  "Include how I like you to talk to me.")
+        self.assertIsNone(harvest.source_step({"passage": prompt}))
+        passage = prompt + "\nAnswer questions\nSave the final version\nPaste it at the start of any new chat"
+        story = {"title": "About Me", "passage": harvest.source_passages(passage)[0],
+                 "candidates": ["Ask your AI to generate an About Me document."], "source_id": "S1:P1"}
+        lesson = harvest.review_lesson({"decision": "first", "evidence": "S1:P1"}, story)
+        self.assertIn("new chats", lesson)
+        self.assertIn("preferences", lesson)
+        self.assertLessEqual(len(lesson.split()), 16)
+
+    def test_clipped_voice_quote_uses_complete_app_rollout(self):
+        story = {"title": "Google voice", "passage": "Google released Gemini 4 Live and Gemini 4 Live Translate, "
+                 "new voice models, with both rolling out across Google’s apps and coming to glasses on Dec. 10."}
+        row = {"decision": "source_sentence", "evidence": "Google released new voice models."}
+        self.assertEqual(harvest.review_lesson(row, story),
+                         "Gemini 4 Live and Gemini 4 Live Translate are rolling out across Google’s apps.")
+
+
     def test_future_license_is_not_current_access(self):
         story = {"title": "MiniMax M4", "passage": "MiniMax unveiled M4 with a promise to make it available under an open weights license."}
         with self.assertRaisesRegex(ValueError, "promised open weights"):
