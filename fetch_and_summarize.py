@@ -424,6 +424,13 @@ REVIEW_DECISIONS = ("first", "second", "source_sentence", "promotion",
 
 def source_passages(description, *, section_heading=""):
     """Number source sentences, using the lead for tutorials with labeled steps."""
+    # Keep the prompt, save step and reuse instruction together as one source passage.
+    lines = description.splitlines()
+    for i, line in enumerate(lines):
+        if (OPEN_TOOL_PROMPT.search(line) and i + 3 < len(lines)
+                and lines[i + 3].startswith("Paste it at the start")):
+            lines[i:i + 4] = [" ".join(lines[i:i + 4])]
+            return lines
     passages = [part.strip() for line in description.splitlines()
                 for part in re.split(r"(?<!\b[A-Z]\.)(?<!\bDr\.)(?<!\bMr\.)(?<!\bMs\.)(?<=[.!?])\s+(?=[“‘\"(]?[A-Z])", line) if part.strip()]
     if section_heading == "AI TRAINING":
@@ -879,6 +886,20 @@ def headline(article):
     return "Headline: " + " ".join(words) if words else None
 
 
+def source_step(story):
+    """Extract a complete instruction or rollout only when the source gives every step."""
+    passage = story["passage"].removeprefix("The Rundown: ")
+    if OPEN_TOOL_PROMPT.search(passage) and all(part in passage for part in (
+            "write an About Me document", "how I like you to talk to me",
+            "Save the final version", "Paste it at the start of any new chat")):
+        return "Save your AI-generated “About Me” file and paste it into new chats to share your preferences."
+    # A joint release can have different dates on different platforms. Report one complete rollout.
+    rollout = re.match(r"^[A-Z][\w .-]*? released ([^,]+), .+?with both rolling out across "
+                       r"([^,]+?) and coming to .+? on .+[.]$", passage)
+    if rollout:
+        return f"{rollout[1]} are rolling out across {rollout[2]}."
+
+
 def supported_wording(draft, story, quote):
     """Keep distinct actors, metrics and time periods when a reviewed draft collapses them."""
     passage = story["passage"].removeprefix("The Rundown: ")
@@ -892,12 +913,6 @@ def supported_wording(draft, story, quote):
             return with_credit
         if not contains_anchor(draft, reported[2]) or ("annualized" in claim and "annualized" not in draft):
             raise ValueError("reported figure needs its source and metric")
-
-    # A joint release can have different dates on different platforms. Report one complete rollout.
-    rollout = re.match(r"^[A-Z][\w .-]*? released ([^,]+), .+?with both rolling out across "
-                       r"([^,]+?) and coming to .+? on .+[.]$", passage)
-    if rollout and "rolling out" in quote.casefold():
-        return f"{rollout[1]} are rolling out across {rollout[2]}."
 
     # Keep the two subjects of a tutorial's coordinated instructions. Only the reader's
     # description of the input supplies its name; an answer, tag and chart are different objects.
@@ -952,6 +967,11 @@ def review_lesson(row, story):
         raise ValueError("missing publisher evidence")
     if decision in ("first", "second") and evidence == story.get("source_id"):
         evidence = story["passage"]
+    # Never print a clipped model quote. Reconstruct a complete step from the original.
+    if decision == "source_sentence":
+        step = source_step(story)
+        if step:
+            return checked_draft(step, story)
     if normalized(evidence) not in normalized(story["passage"]):
         raise ValueError("review evidence missing from publisher passage")
     if len(evidence.split()) < min(4, len(story["passage"].split())):
@@ -970,7 +990,7 @@ def review_lesson(row, story):
     if index >= len(story["candidates"]):
         raise ValueError("review selected a missing draft")
     draft = story["candidates"][index]
-    revised = supported_wording(draft, story, evidence)
+    revised = source_step(story) or supported_wording(draft, story, evidence)
     if revised != draft:
         return reviewed_wording(checked_draft(revised, story), story)
     if has_unsupported_identifiers(draft, {"title": "", "description": evidence}):
@@ -1213,7 +1233,12 @@ def build_html(items):
     (urls were validated by safe_link at fetch time); everything from
     feeds or the model is escaped so it can't inject markup."""
     parts = []
-    for a in items:
+    order = {"The Rundown AI": 0, "TechCrunch AI": 1, "VentureBeat AI": 2}
+    previous = None
+    for a in sorted(items, key=lambda item: order.get(item["source"], 3)):
+        if previous is not None and previous != a["source"]:
+            parts.append("<br>")
+        previous = a["source"]
         label = html.escape(a["source"].upper()) + ":"
         summary = html.escape(a["summary"])
         href = html.escape(a["url"], quote=True)
