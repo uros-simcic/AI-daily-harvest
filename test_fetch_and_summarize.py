@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import tempfile
-from types import SimpleNamespace
+import ssl
 import unittest
 from unittest.mock import Mock, patch
 
@@ -27,6 +27,15 @@ def accept_first(stories):
 
 
 class SafeLinkTests(unittest.TestCase):
+    def test_ambiguous_or_malformed_links_fail_closed(self):
+        for url in (r"https://example.invalid\@techcrunch.com/news", "https://[invalid",
+                    "https://name@techcrunch.com/", "https://techcrunch.com:8080/",
+                    "https://techcrunch.com\n.example.org/", "https://%41.techcrunch.com/"):
+            with self.subTest(url=url):
+                self.assertFalse(safe_link(url, "techcrunch.com"))
+                self.assertFalse(safe_link(unwrap_article_url(url), "techcrunch.com"))
+
+
     def test_techcrunch_https(self):
         self.assertTrue(safe_link(
             "https://techcrunch.com/2026/09/16/example/",
@@ -126,7 +135,30 @@ class LooksLikeFeedTests(unittest.TestCase):
         self.assertFalse(looks_like_feed(body, "text/html; charset=utf-8"))
 
 
+def stream_feed(body, status=200):
+    response = Mock(status_code=status, headers={"content-type": "application/rss+xml"})
+    response.iter_content.return_value = iter([body])
+    return contextlib.nullcontext(response)
+
+
 class FeedSelectionTests(unittest.TestCase):
+    def test_redirect_is_closed_before_requests_can_buffer_it(self):
+        response = Mock(is_redirect=True)
+        with self.assertRaises(harvest.requests.RequestException):
+            harvest.reject_redirect(response, stream=True)
+        response.close.assert_called_once()
+        response.iter_content.assert_not_called()
+
+    def test_redirect_and_oversized_feed_use_backup(self):
+        for failed in (stream_feed(b"", 302), stream_feed(b"x" * 33)):
+            with patch.object(harvest, "FEED_MAX_BYTES", 32), patch.object(
+                    harvest.requests, "get", side_effect=[failed, stream_feed(b"<rss/>")]) as get:
+                self.assertEqual(harvest.download_feed(["first", "second"], "test"), b"<rss/>")
+                for call in get.call_args_list:
+                    self.assertTrue(call.kwargs["stream"])
+                    self.assertFalse(call.kwargs["allow_redirects"])
+
+
     def test_venturebeat_skips_author_profiles_from_the_fallback(self):
         article = "https://venturebeat.com/orchestration/privacy-testing"
         profile = "https://venturebeat.com/author/divija-kota"
@@ -916,10 +948,8 @@ class HarvestEntryPointTests(unittest.TestCase):
         empty_rss = b"<rss version='2.0'><channel></channel></rss>"
 
         def feed_response(url, **kwargs):
-            return SimpleNamespace(
-                status_code=200, headers={"content-type": "application/rss+xml"},
-                content=rss if url == harvest.FEEDS["TechCrunch AI"]["feed"] else empty_rss,
-            )
+            body = rss if url == harvest.FEEDS["TechCrunch AI"]["feed"] else empty_rss
+            return stream_feed(body)
 
         generation_replies = Mock(side_effect=replies)
 
@@ -978,7 +1008,9 @@ class HarvestEntryPointTests(unittest.TestCase):
                         if prepared:
                             delivery = Path(directory) / "delivery.json"
                             with patch.dict(os.environ, {"HARVEST_DELIVERY_FILE": str(delivery)}):
-                                runpy.run_path(str(script), run_name="__main__")
+                                with patch.dict(os.environ, {"GROQ_API_KEY": "test-only",
+                                                            "HARVEST_DELIVERY_FILE": str(delivery)}, clear=True):
+                                    runpy.run_path(str(script), run_name="__main__")
                                 smtp.assert_not_called()
                                 self.assertEqual(state.read_bytes(), initial_seen)
                                 calls = generation_replies.call_count
@@ -1111,6 +1143,9 @@ class SmtpOutcomeTests(unittest.TestCase):
         self.mail.sendmail.return_value = {}
         self.assertEqual(harvest.send_email("<p>Lesson</p>"), (2, 0))
         self.mail.sendmail.assert_called_once()
+        context = self.smtp.call_args.kwargs["context"]
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
 
     def test_partial_refusals_are_counted(self):
         self.mail.sendmail.return_value = {"two@example.invalid": (550, b"refused")}
