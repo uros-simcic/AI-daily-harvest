@@ -10,7 +10,10 @@ one publisher passage per story. Groq writes lessons from those passages and
 reviews the locally checked drafts using `openai/gpt-oss-120b`. Up to three
 batches cover 18 candidates within six requests. A provider error stops further
 batches. Deferred stories remain eligible on a later run while still in the feeds.
-When the reviewer accepts no paraphrase, a directly quoted measurement can pass
+The reviewer selects a draft and cites the supporting publisher text. It can also
+select a complete standalone publisher sentence within the word limit. The log
+records the candidates and decision for each reviewed story.
+When the reviewer declines the drafts, a directly quoted measurement can pass
 a separate local check of the named subject, metric, value, units and surrounding
 qualifiers. Logs identify this path.
 
