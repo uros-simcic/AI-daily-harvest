@@ -52,7 +52,6 @@ FEEDS = {
 MAIL_ENV = ("GMAIL_USER", "GMAIL_APP_PASSWORD", "GMAIL_TO")
 REQUIRED_ENV = ("GROQ_API_KEY", *MAIL_ENV)
 
-ARTICLES_PER_FEED = 4
 MAX_ENTRY_AGE_DAYS = 3  # ignore entries older than this, see entry_is_fresh
 MAX_TAKEAWAY_WORDS = 16
 MAX_STORY_CHARS = 4000  # cap per-story text sent to the model
@@ -226,7 +225,7 @@ def fetch_articles():
             print(f"[warn] {source}: feed did not parse, skipping")
             continue
         before = len(articles)
-        for entry in feed.entries[:ARTICLES_PER_FEED]:
+        for entry in feed.entries:
             if not entry_is_fresh(entry):
                 continue
             if cfg.get("split_issue"):
@@ -399,6 +398,7 @@ def has_unsupported_identifiers(text, article):
 
 
 WRITE_LESSON = """Edit each publisher passage into two standalone lessons, at most 16 words each.
+Identify the event and its subject in both drafts. Preserve roles such as CEO and name the hearing for testimony.
 Write one concrete fact per alternative. Prefer the actual result, announcement or reader task.
 Write the first in plain English and the second close to the publisher's words. Each must stand alone.
 Use the headline only to identify an actor already mentioned. Keep attribution, uncertainty, time,
@@ -615,6 +615,12 @@ OPEN_TOOL_PROMPT = re.compile(r"^Open .{1,45}\b(?:AI|assistant|chat)\b.{0,60}\bp
 # Prefer passages that spell out consequences. Position breaks ties between
 # equally useful passages, so an article lead wins over a later restatement.
 CONCRETE_CLAIMS = (
+    (re.compile(r"\bmissed\b.{0,40}\bdeadline to file\b", re.I),
+     "Name the company, missed deadline, report and regulator. Avoid incidental procedural details."),
+    (re.compile(r"\bcosts? [$€£]\d[\d,.]* per\b", re.I),
+     "Name the product and its price including the full unit of work."),
+    (re.compile(r"\bduring (?:his |her |their )?.{0,30}testimony\b", re.I),
+     "Name the speaker and hearing. Keep one relevant statement with its context, not a list of counts."),
     (re.compile(r"\b(?:said|announced|plans?|pledged)\b.{0,55}\binvest\b.{0,25}[$€£]\d", re.I),
      "Name the investor, amount, location and whether the investment is planned or completed."),
     (re.compile(r"^(?:The Rundown: )?[\w.-]+(?: [\w.-]+){0,2} (?:released|launched)\b.{1,120}\b(?:open[- ]weight|under the .{1,20}licen[cs]e)", re.I),
@@ -657,6 +663,8 @@ def choose_passage(story):
     best = None
     for number, passage in story["passages"].items():
         if len(passage.split()) < 4 or re.match(r"^(?:credit|image source|photo credit):", passage, re.I):
+            continue
+        if re.search(r"^(?:the (?:important|key|operative) word (?:here )?is |.{1,100} is (?:stark|striking|remarkable)\.$)", passage, re.I):
             continue
         focus = next((hint for pattern, hint in CONCRETE_CLAIMS if pattern.search(passage)), "")
         shared = len(title_terms.intersection(re.findall(r"\b\w{4,}\b", passage.casefold())))
@@ -964,9 +972,7 @@ def review_lesson(row, story):
     return reviewed_wording(draft, story)
 
 
-def summarize_all(api_key, articles, *, headline_fallback=False):
-    """Rotate publishers across batches. Reserve a write and a review call per batch."""
-    results = [None] * len(articles)
+def publisher_order(articles):
     groups = collections.defaultdict(list)
     for index, article in enumerate(articles):
         if (is_sponsored_section(article.get("section_heading", ""))
@@ -975,7 +981,19 @@ def summarize_all(api_key, articles, *, headline_fallback=False):
             print(f"[info] story {index + 1}: excluded promotion")
             continue
         groups[article["source"]].append(index)
-    order = (i for group in itertools.zip_longest(*groups.values()) for i in group if i is not None)
+    return (i for group in itertools.zip_longest(*groups.values()) for i in group if i is not None)
+
+
+def select_fresh(articles):
+    """Spend article downloads only on the rotating shortlist, keeping feed order for display."""
+    limit = STORIES_PER_BATCH * (MAX_REQUESTS_PER_DIGEST // 2)
+    return [articles[i] for i in sorted(itertools.islice(publisher_order(articles), limit))]
+
+
+def summarize_all(api_key, articles, *, headline_fallback=False):
+    """Rotate publishers across batches. Reserve a write and a review call per batch."""
+    results = [None] * len(articles)
+    order = publisher_order(articles)
     used = 0
 
     def ask(prompt, batch, name, shape):
@@ -1277,7 +1295,7 @@ if __name__ == "__main__":
         print("nothing new today, no email sent")
         sys.exit()
 
-    fresh = enrich_sources(fresh)
+    fresh = enrich_sources(select_fresh(fresh))
     if not fresh:
         sys.exit("no eligible source text; no email sent")
     for index, article in enumerate(fresh, 1):

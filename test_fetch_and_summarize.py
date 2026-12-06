@@ -280,6 +280,24 @@ class LessonTests(unittest.TestCase):
 
 
 class DigestCoverageTests(unittest.TestCase):
+    def test_shortlist_reserves_space_for_sparse_publishers(self):
+        items = [{"source": source, "description": "News"} for source in ["A"] * 20 + ["B", "C"]]
+        self.assertEqual(harvest.select_fresh(items), items[:16] + items[-2:])
+
+    def test_event_before_procedural_detail(self):
+        lead = "Nvidia missed the deadline to file its quarterly report with the SEC."
+        detail = "Instead, CFO Colette Kress filed a notification of late filing requesting extra time."
+        chosen = harvest.choose_passage({"title": "Nvidia CFO filing requests extra time",
+                                         "passages": {1: lead, 2: detail}})
+        self.assertEqual(chosen["passage"], lead)
+
+    def test_skip_empty_commentary(self):
+        story = {"title": "The contract", "passages": {1: "The important word is contract."}}
+        self.assertIsNone(harvest.choose_passage(story))
+        story["passages"][2] = "Qwen4 costs $0.55 per Intelligence Index task."
+        self.assertEqual(harvest.choose_passage(story)["number"], 2)
+
+
     @staticmethod
     def articles(counts):
         names = ("TechCrunch AI", "VentureBeat AI", "The Rundown AI")
