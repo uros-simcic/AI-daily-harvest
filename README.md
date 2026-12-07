@@ -52,7 +52,7 @@ sent articles are remembered in `seen_titles.txt`.
 
 ## Daily schedule
 
-The workflow starts at 05:19 UTC, with a second trigger at 09:47 UTC.
+The workflow is scheduled for 06:00 UTC, with a backup at 09:00 UTC.
 GitHub can delay or drop either trigger. Both use the Ljubljana calendar day and
 only one can run at a time for the production branch. Before contacting Gmail,
 the workflow records a delivery attempt. A later run for the same day skips
@@ -64,8 +64,8 @@ session. Add the four variables above as repository secrets under
 **Settings → Secrets and variables → Actions**.
 
 For an independent missed-delivery alert, create a daily cron check on
-[Healthchecks.io](https://healthchecks.io/docs/cron/) for `19 5 * * *` UTC with a
-4-hour, 58-minute grace period and an email notification. Save its ping URL as the
+[Healthchecks.io](https://healthchecks.io/docs/cron/) for `0 6 * * *` UTC with a
+3-hour, 30-minute grace period and an email notification. Save its ping URL as the
 `HARVEST_HEALTHCHECK_URL` Actions secret. The workflow pings only after Gmail
 accepts the digest. A day without eligible stories also produces no ping.
 
