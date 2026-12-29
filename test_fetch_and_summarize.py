@@ -170,6 +170,24 @@ class FeedSelectionTests(unittest.TestCase):
         with patch.object(harvest, "download_feed", side_effect=[None, rss, None]):
             self.assertEqual([item["url"] for item in harvest.fetch_articles()], [article])
 
+    def test_venturebeat_filters_site_wide_results_before_shortlisting(self):
+        entries = [
+            ("media/advertise", "Reach enterprise AI buyers", "AI community"),
+            ("business/finance", "Genomics financing", "Sample preparation"),
+            ("business/acquisition", "Lending platform acquisition", "Claim management"),
+            ("business/investing", "AI investment", "New financing"),
+            ("business/labs", "New research lab", "Building large language models"),
+            ("security/example", "Incident report", "New findings"),
+        ]
+        rss = ("<rss version='2.0'><channel>" + "".join(
+            f"<item><title>{title}</title><description>{summary}</description>"
+            f"<link>https://www.bing.com/news/apiclick.aspx?url=https://venturebeat.com/{path}</link></item>"
+            for path, title, summary in entries
+        ) + "</channel></rss>").encode()
+        with patch.object(harvest, "download_feed", side_effect=[None, rss, None]):
+            articles = harvest.fetch_articles()
+        self.assertEqual([a["title"] for a in articles], [entry[1] for entry in entries[3:]])
+
 
 class LessonTests(unittest.TestCase):
     def test_row_deletion_names_the_selection_and_dataset(self):
@@ -659,6 +677,123 @@ class EvidenceReviewTests(unittest.TestCase):
 
 
 class DecemberEditorialTests(unittest.TestCase):
+    def test_december_29_preview_rejects_context_and_evidence_errors(self):
+        examples = [
+            ("AI agents targeted Exchange servers using flaws patched in 2021.",
+             "AI agents exploited Exchange flaws patched in 2021.",
+             "AI agents targeted Exchange servers using flaws patched in 2021."),
+            ("AI labs studied famous conjectures including Millennium Prize problems.",
+             "AI solved several Millennium Prize problems.",
+             "AI labs studied Millennium Prize problems."),
+            ("Founders worry OpenAI could wipe out their products tomorrow.",
+             "AI giants moving up the stack worry founders OpenAI or Anthropic could wipe out tomorrow.",
+             "Founders worry OpenAI could wipe out their products."),
+            ("AI tools may increase demand for cybersecurity workers in 2027.",
+             "2027 could bring more opportunities in cybersecurity.",
+             "AI tools may increase demand for cybersecurity workers in 2027."),
+        ]
+        for passage, bad, good in examples:
+            evidence = {"title": "AI news", "passage": passage}
+            with self.subTest(draft=bad):
+                with self.assertRaises(ValueError):
+                    harvest.checked_draft(bad, evidence)
+                self.assertEqual(harvest.checked_draft(good, evidence), good)
+
+    def test_december_29_preview_prefers_substantive_evidence(self):
+        examples = [
+            ("AI's gift to workers in 2027", "As for 2027, it could bring more opportunities in cybersecurity.",
+             "Research from MIT and Microsoft found that tech companies using AI tools hired fewer junior programmers."),
+            ("Oh My Pi maintainers missed a security fix", "Maintainers missed it, and a researcher used the flaw.",
+             "Oh My Pi's AI reviewer said a security fix needed a maintainer's decision."),
+            ("Can AI be controlled?", "At its best, perplexity offers a way to measure AI capabilities.",
+             "That measure, known as perplexity, tracks how well an AI model predicts the next word."),
+            ("Startup investments", "Which companies made the most startup investments?",
+             "According to PitchBook data, Nvidia participated in 139 investment deals in 2026."),
+            ("Robot sales", "Robots will be bigger than cars.",
+             "Acme CEO Lee expects robot profits to surpass car profits within four years."),
+            ("Cheaper AI in 2027", "The question in 2027 will be whether AI gets cheaper.",
+             "Since summer, token usage surged 89%, but spending remained flat."),
+            ("Competition for startups", "The question for startups is whether they can compete.",
+             "Founders fear large AI labs could replace their products."),
+        ]
+        for title, weak, good in examples:
+            with self.subTest(title=title):
+                chosen = harvest.choose_passage({"title": title, "passages": {1: weak, 8: good}})
+                self.assertEqual(chosen["passage"], good)
+
+    def test_review_cannot_restore_an_unresolved_publisher_sentence(self):
+        sentence = "Maintainers missed it, and a researcher used the flaw to change the main branch."
+        row = {"decision": "source_sentence", "evidence": sentence}
+        with self.assertRaisesRegex(ValueError, "surrounding context"):
+            harvest.review_lesson(row, {"title": "Code review", "passage": sentence})
+
+    def test_dependent_openings_fail_for_drafts_and_publisher_replacements(self):
+        for sentence in (
+            "I call this trend pace-quitting.",
+            "Beyond that, the software will cost $199 per month.",
+            "The company said it made a deal with Instinct.",
+            "The nonprofit urged the watchdog to block Muse.",
+            "Meta distributes the model through its developer portal and Hugging Face.",
+            "The article asks how AI agents might pursue conflicting goals.",
+            "The cyberattacks came amid mounting concerns across Asia.",
+        ):
+            story = {"title": "AI news", "passage": sentence}
+            with self.subTest(sentence=sentence):
+                with self.assertRaisesRegex(ValueError, "surrounding context"):
+                    harvest.checked_draft(sentence, story)
+                with self.assertRaises(ValueError):
+                    harvest.review_lesson({"decision": "source_sentence", "evidence": sentence}, story)
+
+    def test_conditional_price_keeps_its_context_through_review(self):
+        allowance = "Friend's web chatbot will offer 50 free messages per month."
+        price = "Beyond that, the software will cost $199 per month."
+        article = {"title": "Friend's AI pendant costs $999", "source": "TechCrunch AI",
+                   "description": "Friend is updating its AI pendant. " + allowance + " " + price}
+        good = "Friend's web chatbot will cost $199 monthly after 50 free messages."
+
+        def respond(key, prompt, stories, phase, schema):
+            story = stories["1"]
+            self.assertEqual(story["passage"], allowance + " " + price)
+            if phase == "write_lessons":
+                return {"1": {"kind": "editorial", "lessons": [
+                    "Friend's web chatbot will cost $199 monthly.", good]}}
+            self.assertEqual(story["candidates"], [good])
+            self.assertEqual(story["source_id"], "S1:P3")
+            return {"1": {"decision": "first", "evidence": story["source_id"]}}
+
+        with patch.object(harvest, "request_rows", side_effect=respond) as request:
+            self.assertEqual(harvest.summarize_all(None, [article]), [good])
+        self.assertEqual(request.call_count, 2)
+
+    def test_price_cannot_change_period_or_borrow_another_plans_amount(self):
+        story = {"title": "Friend pendant for $999",
+                 "passage": "Friend offers 50 free messages. Beyond that, the chatbot costs $199 per month."}
+        for price in ("$199", "$199 annually", "$999 monthly"):
+            with self.subTest(price=price), self.assertRaises(ValueError):
+                harvest.checked_draft(f"Friend costs {price} after 50 free messages.", story)
+
+    def test_unrelated_sentence_cannot_supply_price_context(self):
+        lead = "Friend announced an AI assistant."
+        story = {"title": "Friend", "passages": {
+            1: lead, 2: "Beyond that, the software will cost $199 per month."}}
+        self.assertEqual(harvest.choose_passage(story)["passage"], lead)
+
+    def test_specific_ai_events_beat_opinion_and_background(self):
+        for title, passages, expected in (
+            ("AI pace-quitting in 2026", {
+                1: "In 2026, a new breed of AI whistleblower emerged.",
+                2: "Since February, at least 16 researchers and engineers left tech jobs, many warning about AI.",
+                3: "I’m calling it pace-quitting and expect the trend to continue into 2027.",
+            }, 2),
+            ("Asia-Pacific ends 2026 on high cyber alert", {
+                1: "More than 50 payment firms in China reportedly experienced AI-assisted attacks.",
+                8: "The cyberattacks came amid mounting cybersecurity concerns across the Asia-Pacific region.",
+            }, 1),
+        ):
+            with self.subTest(title=title):
+                chosen = harvest.choose_passage({"title": title, "passages": passages})
+                self.assertEqual(chosen["passage"], passages[expected])
+
     def test_publisher_passage_to_rendered_lesson(self):
         articles = [{"title": title, "description": passage, "source": "News", "editorial": True,
                      "url": f"https://example.org/{i}"} for i, (title, passage, *_) in enumerate(DEC4_EDITORIAL)]
