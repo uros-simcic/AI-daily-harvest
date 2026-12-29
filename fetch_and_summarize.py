@@ -442,6 +442,10 @@ EDITORIAL_GUIDANCE = """The reader sees only the publisher name and this sentenc
 Name the subject and explain the development. Keep the specific AI connection when supported.
 Prefer a concrete finding, capability, consequence or reusable step over incidental details.
 Avoid first-person commentary, unexplained references, article descriptions and generic background.
+Name the product or group at risk. Use plain language in place of business jargon.
+Keep attempts distinct from results, forecasts from facts, and associations from causes.
+Never infer success, a count, a speaker or a different metric from the headline.
+If the source describes a measurement, explain what it measures or its limitation.
 For a conditional price, name the product and keep the condition, price and billing period together.
 """
 
@@ -517,7 +521,8 @@ NAMED_DATASET = re.compile(
 
 DEPENDENT_OPENING = re.compile(
     r"^(?:i\b|beyond that\b|the (?:company|nonprofit) (?:said|urged)\b|"
-    r"the article (?:asks|discusses)\b|the \w+ came amid\b)", re.I
+    r"the article (?:asks|discusses)\b|the \w+ came amid\b|as for \d{4}, it\b)|"
+    r"\bmissed it\b|\bwipe out (?:tomorrow|soon)[.!?]?$", re.I
 )
 FREE_ALLOWANCE = re.compile(r"\b\d[\d,]* free \w+\b", re.I)
 CONTEXT_REFERENCE = re.compile(
@@ -569,6 +574,14 @@ def validate_lesson(candidate, passages):
             raise ValueError("deletion dataset name missing from cited passage")
     if CONTEXT_REFERENCE.search(lesson) or DEPENDENT_OPENING.search(lesson):
         raise ValueError("reference needs surrounding context")
+    if re.search(r"\b(?:targeted|targeting|attempted to target)\b", passage, re.I):
+        for result in re.findall(r"\b(?:exploited|breached|compromised)\b", lesson, re.I):
+            if not contains_anchor(passage, result):
+                raise ValueError("targeting alone does not establish success")
+    if re.search(r"\bsolved several\b", lesson, re.I) and not contains_anchor(passage, "solved several"):
+        raise ValueError("unsupported count of solved problems")
+    if re.match(r"^\d{4} (?:could|may|might) bring more opportunities\b", lesson, re.I):
+        raise ValueError("generic forecast without a subject")
     allowance = FREE_ALLOWANCE.search(passage)
     if allowance and "beyond that," in passage.casefold() and re.search(r"[$€£]\d", lesson):
         if not contains_anchor(lesson, allowance[0]) or not re.search(r"\b(?:after|beyond|over)\b", lesson, re.I):
@@ -684,6 +697,16 @@ OPEN_TOOL_PROMPT = re.compile(r"^Open .{1,45}\b(?:AI|assistant|chat)\b.{0,60}\bp
 # Prefer passages that spell out consequences. Position breaks ties between
 # equally useful passages, so an article lead wins over a later restatement.
 CONCRETE_CLAIMS = (
+    (re.compile(r"\b(?:research|study|survey)\b.{1,80}\bfound\b.{1,90}\bAI\b", re.I),
+     "Name the source, the affected group and the finding. Preserve uncertainty."),
+    (re.compile(r"\b(?:according to|data from)\b.{1,65}\b(?:data|analysis)\b.{1,100}\b\d+ (?:investment )?deals\b", re.I),
+     "Report one dated deal count, its subject and source. Keep different years separate."),
+    (re.compile(r"\b(?:CEO|founder)\b.{1,100}\b(?:expects?|predicts?)\b.{1,120}\bwithin\b", re.I),
+     "Name the speaker, forecast, metric and time frame. Keep the forecast tentative."),
+    (re.compile(r"\bknown as\b.{1,60}\b(?:tracks|measures)\b.{1,80}\bAI\b", re.I),
+     "Name the metric and explain what it measures, without implying it measures more."),
+    (re.compile(r"\b(?:consumption|usage|volume)\b.{1,40}\d+%.{1,75}\bspending\b.{1,30}\bflat\b", re.I),
+     "Keep the period and contrast between usage and spending. Avoid speculating about causes."),
     (re.compile(r"\b(?:at least|more than) \d[\d,]*\b.{1,140}\bAI\b", re.I),
      "Name the affected group and the AI connection. Keep the lower bound and any uncertainty."),
     (re.compile(r"\bmissed\b.{0,40}\bdeadline to file\b", re.I),
@@ -747,9 +770,11 @@ def choose_passage(story):
         # For an explicit consequence, prefer its first occurrence. Otherwise
         # prefer a relevant lead over an incidental mention deep in the story.
         # A focused report can still use the headline to resolve the company's name.
+        question = passage.endswith("?") or re.search(r"\bthe question\b.{0,50}\b(?:is|will be)\b", passage, re.I)
         dependent = DEPENDENT_OPENING.search(passage) and not (
             focus and re.match(r"The company said\b", passage, re.I))
-        rank = (not dependent, bool(focus), -number if focus else min(shared, 3) - (number - 1) / 4)
+        rank = (not dependent, bool(focus), not question,
+                -number if focus else min(shared, 3) - (number - 1) / 4)
         if best is None or rank > best[0]:
             best = (rank, number, passage, focus)
     if not best:

@@ -677,6 +677,56 @@ class EvidenceReviewTests(unittest.TestCase):
 
 
 class DecemberEditorialTests(unittest.TestCase):
+    def test_december_29_preview_rejects_context_and_evidence_errors(self):
+        examples = [
+            ("AI agents targeted Exchange servers using flaws patched in 2021.",
+             "AI agents exploited Exchange flaws patched in 2021.",
+             "AI agents targeted Exchange servers using flaws patched in 2021."),
+            ("AI labs studied famous conjectures including Millennium Prize problems.",
+             "AI solved several Millennium Prize problems.",
+             "AI labs studied Millennium Prize problems."),
+            ("Founders worry OpenAI could wipe out their products tomorrow.",
+             "AI giants moving up the stack worry founders OpenAI or Anthropic could wipe out tomorrow.",
+             "Founders worry OpenAI could wipe out their products."),
+            ("AI tools may increase demand for cybersecurity workers in 2027.",
+             "2027 could bring more opportunities in cybersecurity.",
+             "AI tools may increase demand for cybersecurity workers in 2027."),
+        ]
+        for passage, bad, good in examples:
+            evidence = {"title": "AI news", "passage": passage}
+            with self.subTest(draft=bad):
+                with self.assertRaises(ValueError):
+                    harvest.checked_draft(bad, evidence)
+                self.assertEqual(harvest.checked_draft(good, evidence), good)
+
+    def test_december_29_preview_prefers_substantive_evidence(self):
+        examples = [
+            ("AI's gift to workers in 2027", "As for 2027, it could bring more opportunities in cybersecurity.",
+             "Research from MIT and Microsoft found that tech companies using AI tools hired fewer junior programmers."),
+            ("Oh My Pi maintainers missed a security fix", "Maintainers missed it, and a researcher used the flaw.",
+             "Oh My Pi's AI reviewer said a security fix needed a maintainer's decision."),
+            ("Can AI be controlled?", "At its best, perplexity offers a way to measure AI capabilities.",
+             "That measure, known as perplexity, tracks how well an AI model predicts the next word."),
+            ("Startup investments", "Which companies made the most startup investments?",
+             "According to PitchBook data, Nvidia participated in 139 investment deals in 2026."),
+            ("Robot sales", "Robots will be bigger than cars.",
+             "Acme CEO Lee expects robot profits to surpass car profits within four years."),
+            ("Cheaper AI in 2027", "The question in 2027 will be whether AI gets cheaper.",
+             "Since summer, token usage surged 89%, but spending remained flat."),
+            ("Competition for startups", "The question for startups is whether they can compete.",
+             "Founders fear large AI labs could replace their products."),
+        ]
+        for title, weak, good in examples:
+            with self.subTest(title=title):
+                chosen = harvest.choose_passage({"title": title, "passages": {1: weak, 8: good}})
+                self.assertEqual(chosen["passage"], good)
+
+    def test_review_cannot_restore_an_unresolved_publisher_sentence(self):
+        sentence = "Maintainers missed it, and a researcher used the flaw to change the main branch."
+        row = {"decision": "source_sentence", "evidence": sentence}
+        with self.assertRaisesRegex(ValueError, "surrounding context"):
+            harvest.review_lesson(row, {"title": "Code review", "passage": sentence})
+
     def test_dependent_openings_fail_for_drafts_and_publisher_replacements(self):
         for sentence in (
             "I call this trend pace-quitting.",
