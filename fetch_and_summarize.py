@@ -36,7 +36,7 @@ FEEDS = {
         # checkpoint), so bing news rss is the working fallback and
         # still carries the original venturebeat.com article urls
         "feed": [
-            "https://venturebeat.com/feed/",
+            "https://venturebeat.com/feed",
             "https://www.bing.com/news/search?q=site%3Aventurebeat.com&format=rss",
         ],
         "domains": ["venturebeat.com"],
