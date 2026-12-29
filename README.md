@@ -5,8 +5,13 @@
 AI news from TechCrunch, VentureBeat and The Rundown, delivered as short,
 practical lessons in one daily email.
 
-The app rotates between publishers in batches of up to six stories. It chooses
-one publisher passage per story. Groq writes lessons from those passages and
+The app rotates between publishers in batches of up to six stories. It skips
+VentureBeat author profiles and advertising pages. VentureBeat business stories
+need an explicit AI topic in the feed title or description.
+
+The app chooses one publisher passage per story, favoring concrete events
+over commentary. When a price follows a sentence giving a free allowance,
+the app can keep both sentences together as evidence. Groq writes lessons and
 reviews the locally checked drafts using `openai/gpt-oss-120b`. Up to three
 batches cover 18 candidates within six requests. A provider error stops further
 batches. Deferred stories remain eligible on a later run while still in the feeds.
@@ -18,6 +23,8 @@ a separate local check of the named subject, metric, value, units and surroundin
 qualifiers. Logs identify this path.
 
 The leading publisher label links to the article. Each lesson is at most 16 words.
+Both editing passes ask for a sentence that makes sense without the headline.
+Local checks reject common unresolved references in drafts and quoted replacements.
 Confirmed editorial stories can use a labeled original title of up to 16 words.
 The log counts lessons and headline fallbacks. Selection logs distinguish
 excluded and deferred stories.
