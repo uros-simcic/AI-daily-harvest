@@ -33,8 +33,8 @@ FEEDS = {
         # the category/ai feed froze on a fixed set of old articles;
         # the site feed is chronological and effectively all AI anyway.
         # venturebeat.com itself 429s github actions (vercel bot
-        # checkpoint), so bing news rss is the working fallback and
-        # still carries the original venturebeat.com article urls
+        # checkpoint), so download_feed tries Bing first on Actions.
+        # Both feeds retain the original venturebeat.com article URLs.
         "feed": [
             "https://venturebeat.com/feed",
             "https://www.bing.com/news/search?q=site%3Aventurebeat.com&format=rss",
@@ -148,6 +148,8 @@ def download_feed(urls, source):
     """
     if isinstance(urls, str):
         urls = [urls]
+    if source == "VentureBeat AI" and os.getenv("GITHUB_ACTIONS") == "true":
+        urls = list(reversed(urls))
     for i, url in enumerate(urls):
         try:
             with requests.get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT},
@@ -164,11 +166,20 @@ def download_feed(urls, source):
                 if not looks_like_feed(body, resp.headers.get("content-type", "")):
                     print(f"[warn] {source}: response was not a feed")
                     continue
+                if source == "VentureBeat AI" and i + 1 < len(urls):
+                    entries = feedparser.parse(bytes(body)).entries
+                    if not any(entry_is_fresh(e) and safe_link(
+                            unwrap_article_url(e.get("link", "")), FEEDS[source]["domains"])
+                            for e in entries):
+                        print(f"[info] {source}: no fresh publisher links, trying alternate feed")
+                        continue
         except (requests.RequestException, ValueError):
             print(f"[warn] {source}: failed or oversized feed")
             continue
         if i:
             print(f"[info] {source}: using fallback feed {url}")
+        elif source == "VentureBeat AI":
+            print(f"[info] {source}: using {urlparse(url).hostname}")
         return bytes(body)
     return None
 

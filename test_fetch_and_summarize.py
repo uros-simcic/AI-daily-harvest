@@ -142,6 +142,29 @@ def stream_feed(body, status=200):
 
 
 class FeedSelectionTests(unittest.TestCase):
+    def test_venturebeat_feed_order_and_fallback(self):
+        source = "VentureBeat AI"
+        urls = harvest.FEEDS[source]["feed"]
+        direct, bing = urls
+        good = (b"<rss version='2.0'><channel><item><title>AI research</title>"
+                b"<link>https://venturebeat.com/technology/report</link></item></channel></rss>")
+        stale = good.replace(b"<item>", b"<item><pubDate>Sat, 01 Jan 2000 12:00:00 GMT</pubDate>")
+        for actions, expected, first in (
+            ("true", [bing], (good, 200)),
+            ("false", [direct], (good, 200)),
+            ("true", [bing, direct], (stale, 200)),
+            ("true", [bing, direct], (good.replace(b"venturebeat.com", b"example.org"), 200)),
+            ("true", [bing, direct], (b"<rss/>", 200)),
+            ("false", [direct, bing], (b"", 429)),
+        ):
+            with self.subTest(actions=actions, first=first), patch.dict(
+                    os.environ, {"GITHUB_ACTIONS": actions}), patch.object(
+                    harvest.requests, "get", side_effect=[stream_feed(*first), stream_feed(good)]) as get:
+                self.assertEqual(harvest.download_feed(urls, source), good)
+                self.assertEqual([call.args[0] for call in get.call_args_list], expected)
+                self.assertTrue(all(not call.kwargs["allow_redirects"] for call in get.call_args_list))
+                self.assertEqual(urls, [direct, bing])
+
     def test_redirect_is_closed_before_requests_can_buffer_it(self):
         response = Mock(is_redirect=True)
         with self.assertRaises(harvest.requests.RequestException):
